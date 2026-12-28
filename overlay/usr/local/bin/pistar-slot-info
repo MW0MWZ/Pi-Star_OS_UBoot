@@ -1,0 +1,58 @@
+#!/bin/sh
+# pistar-slot-info - Display current A/B slot status
+# Part of Pi-Star OS
+
+SLOT_CONF="/boot/firmware/slot.conf"
+
+if [ ! -f "$SLOT_CONF" ]; then
+	echo "Error: $SLOT_CONF not found" >&2
+	exit 1
+fi
+
+# shellcheck disable=SC1090
+. "$SLOT_CONF"
+# shellcheck source=../lib/pistar-os/bootslot.sh
+. /usr/local/lib/pistar-os/bootslot.sh
+
+# Where the bootloader loads kernels, device trees and overlays from.
+# Asking boot_prefix directly reported "shared layout" on every U-Boot board,
+# because os_prefix and config.txt are Raspberry Pi concepts and neither exists
+# there. Misleading rather than harmful - the upgrade path reads the slot from
+# slot.conf, not from here - but it reads as though an upgrade would refuse.
+boot_dir=$(slot_boot_dir "$(active_slot)")
+[ -n "$boot_dir" ] || boot_dir="$BOOTSLOT_FW_DIR/ (shared layout)"
+
+# Map slot letter to partition number
+slot_to_part() {
+	case "$1" in
+		A) echo "2" ;;
+		B) echo "3" ;;
+		*) echo "?" ;;
+	esac
+}
+
+active_part=$(slot_to_part "$ACTIVE_SLOT")
+
+# Determine boot status
+if [ "$PENDING" = "true" ]; then
+	boot_status="PENDING (try $BOOT_TRIES)"
+else
+	boot_status="OK"
+fi
+
+# Format version strings
+slot_a_ver="${SLOT_A_VERSION:-not installed}"
+slot_b_ver="${SLOT_B_VERSION:-not installed}"
+
+echo "Pi-Star OS Slot Information"
+echo "Active Slot:  $ACTIVE_SLOT (partition $active_part)"
+echo "Slot A:       $slot_a_ver"
+echo "Slot B:       $slot_b_ver"
+echo "Boot Status:  $boot_status"
+echo "Pending:      $PENDING"
+echo "Boot files:   $boot_dir"
+
+if [ -n "$PREVIOUS_SLOT" ]; then
+	prev_part=$(slot_to_part "$PREVIOUS_SLOT")
+	echo "Previous:     $PREVIOUS_SLOT (partition $prev_part)"
+fi

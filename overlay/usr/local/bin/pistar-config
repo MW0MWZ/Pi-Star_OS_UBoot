@@ -1,0 +1,356 @@
+#!/bin/sh
+# pistar-config - Boot configuration processor
+# Part of Pi-Star OS
+#
+# Sources, in priority order:
+#   1. /boot/firmware/pistar-config.txt  — fresh settings from user
+#   2. /data/etc/pistar-user.conf        — saved settings from prior boot
+#
+# When pistar-config.txt is present, the saved settings are applied first
+# and pistar-config.txt's on top; the result is saved to
+# /data/etc/pistar-user.conf so it survives A/B upgrades (a setting
+# pistar-config.txt leaves out keeps its saved value). Pi-Star MCP keeps
+# pistar-user.conf in step with changes made on the dashboard.
+# The pistar-config.txt is DELETED after processing for security.
+
+CONFIG_FILE="/boot/firmware/pistar-config.txt"
+SAVED_CONF="/data/etc/pistar-user.conf"
+SLOT_CONF="/boot/firmware/slot.conf"
+LOG_FILE="/var/log/pistar-config.log"
+# Present once this slot's /etc/shadow has taken the saved password hash.
+# It lives on the slot's own /etc, so each newly installed slot restores
+# the hash once; after that the slot's hash is the current one.
+PW_MARKER="/etc/.pistar-password-restored"
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+}
+
+# ── Migrations for persisted files ───────────────────────────────────
+# Images up to 2026.11.15 wrote "nocarrier" into dhcpcd.conf; it is not a
+# dhcpcd option and is logged as an error at every start.
+DHCPCD_CONF="/etc/dhcpcd/dhcpcd.conf"
+if [ -f "$DHCPCD_CONF" ] && grep -qx 'nocarrier' "$DHCPCD_CONF"; then
+    sed -i '/^nocarrier$/d' "$DHCPCD_CONF"
+    log "Removed unknown option 'nocarrier' from $DHCPCD_CONF"
+fi
+
+# dropbear's -B lets an account with an empty password log in with no
+# password; Pi-Star never wants that. Taken out of DROPBEAR_OPTS wherever
+# it is found (images up to 2026.11.22 set it), at every boot, before
+# dropbear starts.
+DROPBEAR_CONF="/etc/conf.d/dropbear"
+if [ -f "$DROPBEAR_CONF" ] && grep -Eq '^DROPBEAR_OPTS=(.*["'"'"'[:space:]])?-B(["'"'"'[:space:]]|$)' "$DROPBEAR_CONF"; then
+    sed -i -E '/^DROPBEAR_OPTS=/{
+:a
+s/(["'"'"'[:space:]]|=)-B(["'"'"'[:space:]]|$)/\1\2/
+ta
+s/=(["'"'"']?)[[:space:]]+/=\1/
+s/[[:space:]]+(["'"'"']?)$/\1/
+s/[[:space:]]{2,}/ /g
+}' "$DROPBEAR_CONF"
+    log "Removed dropbear option -B (blank password logins) from $DROPBEAR_CONF"
+fi
+
+# ── Phase 1: Source selection ────────────────────────────────────────
+TXT_PRESENT=false
+if [ -f "$CONFIG_FILE" ]; then
+    TXT_PRESENT=true
+    log "Processing Pi-Star OS configuration from pistar-config.txt..."
+elif [ -f "$SAVED_CONF" ]; then
+    log "Applying saved configuration from $SAVED_CONF..."
+else
+    # Nothing to apply: a new card. Still record the current password
+    # hash so that a password changed later (Pi-Star MCP updates this
+    # file) survives A/B upgrades, which bring a fresh /etc/shadow; and
+    # SSH, off on a new card, as a choice from now on.
+    if [ -e /etc/runlevels/default/dropbear ]; then
+        rc-update del dropbear default >/dev/null 2>&1
+    fi
+    HASH=$(sed -n 's/^pi-star:\([^:]*\):.*/\1/p' /etc/shadow)
+    mkdir -p /data/etc
+    {
+        echo "# Pi-Star OS saved user configuration"
+        echo "# Generated: $(date '+%Y-%m-%d %H:%M:%S')"
+        if [ -n "$HASH" ]; then echo "user_password_hash=$HASH"; fi
+        echo "enable_ssh=false"
+    } > "$SAVED_CONF"
+    chmod 0600 "$SAVED_CONF"
+    log "Created $SAVED_CONF: the current password hash, SSH off"
+    touch "$PW_MARKER"
+    exit 0
+fi
+
+# Log active slot for diagnostics
+if [ -f "$SLOT_CONF" ]; then
+    # shellcheck disable=SC1090
+    . "$SLOT_CONF"
+    log "Active slot: ${ACTIVE_SLOT:-unknown}, pending: ${PENDING:-unknown}"
+fi
+
+# ── Phase 2: Parse and apply ─────────────────────────────────────────
+WIFI_COUNT=0
+CONFIG_KEYS=""
+SAVE_HOSTNAME=""
+SAVE_TIMEZONE=""
+SAVE_LOCALE=""
+SAVE_SSH=""
+SAVE_SSH_PASSWORD=""
+# The saved settings were there before this boot (a hotspot set up
+# already, not a new card)
+SAVED_PRESENT=false
+[ -f "$SAVED_CONF" ] && SAVED_PRESENT=true
+
+# apply_file FILE: applies one source; FROM_CONFIG_TXT says which it is
+apply_file() {
+while IFS='=' read -r key value; do
+    # Skip comments and empty lines
+    case "$key" in
+        "#"*|"") continue ;;
+    esac
+
+    # Trim whitespace
+    key=$(echo "$key" | tr -d ' ')
+    value=$(echo "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
+    # Unset settings (e.g. "hostname=" in the saved config when
+    # pistar-config.txt didn't set one) must not overwrite anything.
+    [ -n "$value" ] || continue
+
+    # What pistar-config.txt sets wins over a Pi-Star backup restored (or
+    # Pi-Star 4 settings imported) by Pi-Star MCP: it is told which keys
+    # were set, never their values
+    $FROM_CONFIG_TXT && CONFIG_KEYS="$CONFIG_KEYS $key"
+
+    case "$key" in
+        wifi_ssid|wifi_ssid_*)
+            # Only process from pistar-config.txt — WiFi persists via bind mount
+            if $FROM_CONFIG_TXT; then
+                priority=$(echo "$key" | sed 's/wifi_ssid_*//')
+                [ -z "$priority" ] && priority=1
+                eval "WIFI_SSID_${priority}=\"\$value\""
+                WIFI_COUNT=$((WIFI_COUNT + 1))
+                log "Found WiFi network: $value (priority $priority)"
+            fi
+            ;;
+
+        wifi_password|wifi_password_*)
+            if $FROM_CONFIG_TXT; then
+                priority=$(echo "$key" | sed 's/wifi_password_*//')
+                [ -z "$priority" ] && priority=1
+                eval "WIFI_PASS_${priority}=\"\$value\""
+            fi
+            ;;
+
+        wifi_country)
+            if $FROM_CONFIG_TXT; then
+                log "Setting WiFi country: $value"
+                WIFI_COUNTRY="$value"
+            fi
+            ;;
+
+        user_password)
+            # Only process plaintext passwords from pistar-config.txt
+            if $FROM_CONFIG_TXT; then
+                log "Setting pi-star user password"
+                echo "pi-star:$value" | chpasswd
+            fi
+            ;;
+
+        user_password_hash)
+            # Only process from saved config. On a slot's first boot, restore
+            # the saved hash; afterwards keep the saved copy in step with the
+            # slot's hash so changes made with passwd also survive upgrades.
+            if ! $FROM_CONFIG_TXT; then
+                if [ ! -f "$PW_MARKER" ]; then
+                    log "Restoring pi-star password hash"
+                    sed -i "s|^pi-star:[^:]*:|pi-star:${value}:|" /etc/shadow
+                    touch "$PW_MARKER"
+                else
+                    current=$(sed -n 's/^pi-star:\([^:]*\):.*/\1/p' /etc/shadow)
+                    if [ -n "$current" ] && [ "$current" != "$value" ]; then
+                        log "Saving changed pi-star password hash"
+                        awk -v h="$current" 'BEGIN { FS = OFS = "=" } $1 == "user_password_hash" { $0 = "user_password_hash=" h } { print }' \
+                            "$SAVED_CONF" > "$SAVED_CONF.tmp" && \
+                            chmod 0600 "$SAVED_CONF.tmp" && mv "$SAVED_CONF.tmp" "$SAVED_CONF"
+                    fi
+                fi
+            fi
+            ;;
+
+        enable_ssh)
+            # SSH on (dropbear started at boot) only with "true"
+            if [ "$value" = "true" ]; then SAVE_SSH=true; else SAVE_SSH=false; fi
+            ;;
+
+        enable_ssh_password)
+            # How SSH logs in once on: it never turns SSH on
+            SAVE_SSH_PASSWORD="$value"
+            if [ "$value" = "true" ]; then
+                log "Enabling SSH password authentication"
+                sed -i 's/DROPBEAR_OPTS=.*/DROPBEAR_OPTS=""/' /etc/conf.d/dropbear
+            else
+                log "SSH key-only authentication enabled"
+                sed -i 's/DROPBEAR_OPTS=.*/DROPBEAR_OPTS="-s"/' /etc/conf.d/dropbear
+            fi
+            ;;
+
+        ssh_key)
+            # Only process from pistar-config.txt — keys persist via bind
+            # mount. Used once SSH is on: it does not turn SSH on.
+            if $FROM_CONFIG_TXT; then
+                mkdir -p /home/pi-star/.ssh
+                # A key already there (the same key, whatever its comment)
+                # is not added again
+                blob=$(echo "$value" | awk '{ for (i = 1; i < NF; i++) if ($i ~ /^(ssh-|ecdsa-|sk-)/) { print $(i + 1); exit } }')
+                if [ -n "$blob" ] && [ -f /home/pi-star/.ssh/authorized_keys ] && \
+                    awk -v b="$blob" '{ for (i = 1; i <= NF; i++) if ($i == b) f = 1 } END { exit !f }' /home/pi-star/.ssh/authorized_keys; then
+                    log "SSH public key already present"
+                else
+                    log "Adding SSH public key"
+                    echo "$value" >> /home/pi-star/.ssh/authorized_keys
+                fi
+                chmod 700 /home/pi-star/.ssh
+                chmod 600 /home/pi-star/.ssh/authorized_keys
+                chown -R pi-star:pi-star /home/pi-star/.ssh
+            fi
+            ;;
+
+        hostname)
+            SAVE_HOSTNAME="$value"
+            log "Setting hostname: $value"
+            echo "$value" > /etc/hostname
+            hostname "$value"
+            sed -i "s/127.0.1.1.*/127.0.1.1   $value/" /etc/hosts
+            ;;
+
+        timezone)
+            SAVE_TIMEZONE="$value"
+            log "Setting timezone: $value"
+            if [ -f "/usr/share/zoneinfo/$value" ]; then
+                cp "/usr/share/zoneinfo/$value" /etc/localtime
+                echo "$value" > /etc/timezone
+            else
+                log "WARNING: timezone '$value' not found"
+            fi
+            ;;
+
+        backup_passphrase)
+            # The passphrase of an encrypted Pi-Star backup put on the boot
+            # partition: Pi-Star MCP restores the backup as it starts. Handed
+            # over in RAM, readable only by root, never saved; MCP deletes
+            # it once used.
+            if $FROM_CONFIG_TXT; then
+                (umask 077; printf '%s\n' "$value" > /run/pistar-backup-passphrase)
+                log "Backup passphrase handed to Pi-Star MCP"
+            fi
+            ;;
+
+        locale)
+            SAVE_LOCALE="$value"
+            log "Setting locale: $value"
+            mkdir -p /etc/profile.d
+            echo "export LANG=$value" > /etc/profile.d/locale.sh
+            ;;
+    esac
+done < "$1"
+}
+
+# The saved settings, then pistar-config.txt's on top
+if [ -f "$SAVED_CONF" ]; then
+    FROM_CONFIG_TXT=false
+    apply_file "$SAVED_CONF"
+fi
+if $TXT_PRESENT; then
+    FROM_CONFIG_TXT=true
+    apply_file "$CONFIG_FILE"
+fi
+
+# SSH on or off: on only with enable_ssh=true (saved, or in
+# pistar-config.txt). With no choice saved, a hotspot set up before SSH
+# was off by default (images before 2026-12-07, where it was on from the
+# start) keeps it on; a new card has it off. Either way it is saved as a
+# choice from now on.
+if [ -z "$SAVE_SSH" ]; then
+    if $SAVED_PRESENT; then
+        SAVE_SSH=true
+        log "SSH: set up before SSH was off by default, so kept on"
+    else
+        SAVE_SSH=false
+    fi
+    if ! $TXT_PRESENT; then
+        printf 'enable_ssh=%s\n' "$SAVE_SSH" >> "$SAVED_CONF"
+        log "Saved enable_ssh=$SAVE_SSH to $SAVED_CONF"
+    fi
+fi
+if [ "$SAVE_SSH" = "false" ]; then
+    if [ -e /etc/runlevels/default/dropbear ]; then
+        rc-update del dropbear default >/dev/null 2>&1
+        log "SSH turned off"
+    fi
+elif [ ! -e /etc/runlevels/default/dropbear ]; then
+    rc-update add dropbear default >/dev/null 2>&1
+    log "SSH turned on"
+fi
+
+# The keys pistar-config.txt set, for Pi-Star MCP (in RAM, root only)
+if $TXT_PRESENT && [ -n "$CONFIG_KEYS" ]; then
+    (umask 077; printf '%s\n' $CONFIG_KEYS > /run/pistar-config-keys)
+fi
+
+# Build wpa_supplicant configuration (only from pistar-config.txt)
+if [ "$WIFI_COUNT" -gt 0 ]; then
+    log "Building wpa_supplicant configuration..."
+    WPA_CONF="/etc/wpa_supplicant/wpa_supplicant.conf"
+
+    cat > "$WPA_CONF" <<WPA_HEADER
+ctrl_interface=/var/run/wpa_supplicant
+ctrl_interface_group=0
+update_config=1
+country=${WIFI_COUNTRY:-GB}
+WPA_HEADER
+
+    for i in 10 9 8 7 6 5 4 3 2 1; do
+        eval "ssid=\$WIFI_SSID_${i}"
+        eval "pass=\$WIFI_PASS_${i}"
+
+        if [ -n "$ssid" ] && [ -n "$pass" ]; then
+            log "Adding network: $ssid (priority $i)"
+            wpa_passphrase "$ssid" "$pass" | sed "s/}/\tpriority=$i\n}/" >> "$WPA_CONF"
+        fi
+    done
+fi
+
+# ── Phase 3: Save and clean up (only from pistar-config.txt) ─────────
+if $TXT_PRESENT; then
+    # Extract the password hash that chpasswd just set
+    HASH=$(sed -n 's/^pi-star:\([^:]*\):.*/\1/p' /etc/shadow)
+
+    # Ensure /data/etc exists
+    mkdir -p /data/etc
+
+    # Write the saved config: the saved settings with pistar-config.txt's
+    # applied over them
+    {
+        echo "# Pi-Star OS saved user configuration"
+        echo "# Generated: $(date '+%Y-%m-%d %H:%M:%S')"
+        echo "# Pi-Star MCP keeps this file in step; a pistar-config.txt is merged into it."
+        echo "user_password_hash=$HASH"
+        echo "enable_ssh=$SAVE_SSH"
+        if [ -n "$SAVE_SSH_PASSWORD" ]; then echo "enable_ssh_password=$SAVE_SSH_PASSWORD"; fi
+        echo "hostname=${SAVE_HOSTNAME}"
+        echo "timezone=${SAVE_TIMEZONE}"
+        echo "locale=${SAVE_LOCALE}"
+    } > "$SAVED_CONF.tmp"
+    chmod 0600 "$SAVED_CONF.tmp"
+    chown root:root "$SAVED_CONF.tmp"
+    mv "$SAVED_CONF.tmp" "$SAVED_CONF"
+    touch "$PW_MARKER"
+    log "Saved user configuration to $SAVED_CONF"
+
+    # Delete config file — it contains passwords
+    rm -f "$CONFIG_FILE"
+    log "Configuration complete — config file securely deleted."
+else
+    log "Configuration applied from saved settings."
+fi

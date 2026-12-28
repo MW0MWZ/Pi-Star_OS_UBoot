@@ -1,0 +1,95 @@
+name: Cleanup
+
+# Safety net for storage. The build already deletes its own artifacts and
+# prunes releases, but only when it reaches the end: a build cancelled or
+# failed after uploading leaves ~160 MiB per board behind, and at that size it
+# does not take many to exhaust the account's whole Actions storage allowance.
+# This runs daily so nothing accumulates unattended.
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Delete every artifact
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -eu
+        # Artifacts in this repository are transport between the build and
+        # release jobs, never a deliverable: every file in one is published as a
+        # release asset. A build in flight is protected by the concurrency
+        # group on the build workflow plus its own delete step, and the worst
+        # case if one is removed early is a rebuild, not lost data.
+        TOTAL=0
+        COUNT=0
+        gh api "repos/${{ github.repository }}/actions/artifacts" --paginate \
+          --jq '.artifacts[] | select(.expired | not) | "\(.id) \(.size_in_bytes) \(.name)"' > /tmp/arts || true
+        while read -r id size name; do
+          [ -n "${id:-}" ] || continue
+          gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" \
+            && { echo "deleted $name ($((size / 1048576)) MiB)"; \
+                 TOTAL=$((TOTAL + size)); COUNT=$((COUNT + 1)); }
+        done < /tmp/arts
+        echo "Deleted $COUNT artifacts, $((TOTAL / 1048576)) MiB"
+        echo "Deleted **$COUNT** artifacts, **$((TOTAL / 1048576)) MiB**" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Prune releases and tags to the newest 3
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -eu
+        # The build prunes after each publish; this catches a build that
+        # published and then failed before pruning. The script is given
+        # GitHub's current latest as the "just published" version, which is what
+        # its safety checks require, and it refuses to touch anything if the
+        # repository does not look the way it expects.
+        LATEST=$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>/dev/null || true)
+        if [ -z "$LATEST" ]; then
+          echo "No published release yet; nothing to prune."
+          exit 0
+        fi
+        .github/scripts/prune-releases.sh "${{ github.repository }}" 3 "$LATEST"
+
+    - name: Prune workflow runs to the newest 10
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -eu
+        # Runs hold logs, and a deleted run takes any artifact still attached to
+        # it. Only finished runs are touched, and the newest 10 are always kept
+        # so recent history stays readable.
+        gh api "repos/${{ github.repository }}/actions/runs" --paginate \
+          --jq '.workflow_runs[] | select(.status == "completed") | "\(.id) \(.created_at) \(.name)"' \
+          | sort -k1,1nr > /tmp/runs || true
+        TOTAL=$(wc -l < /tmp/runs)
+        echo "$TOTAL finished runs"
+        if [ "$TOTAL" -le 10 ]; then
+          echo "Nothing to prune."
+          exit 0
+        fi
+        tail -n +11 /tmp/runs | while read -r id created name; do
+          [ -n "${id:-}" ] || continue
+          # Re-checked immediately before deletion: never remove a run that has
+          # started again or is no longer finished.
+          st=$(gh api "repos/${{ github.repository }}/actions/runs/$id" --jq .status 2>/dev/null || echo gone)
+          case "$st" in
+            completed) gh api -X DELETE "repos/${{ github.repository }}/actions/runs/$id" \
+                         && echo "deleted run $id ($created, $name)" ;;
+            gone) echo "run $id already gone" ;;
+            *) echo "run $id is $st, left alone" ;;
+          esac
+        done

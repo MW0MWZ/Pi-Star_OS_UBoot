@@ -1,0 +1,1425 @@
+name: Build Pi-Star OS Image (U-Boot boards)
+
+# Manual only for now. There is deliberately no schedule: this repository is
+# still being brought up, and an unattended build would publish releases for
+# boards that have not yet been booted on real hardware.
+on:
+  workflow_dispatch:
+    inputs:
+      boards:
+        description: 'Boards to build (space separated), or "all"'
+        required: false
+        default: 'all'
+
+env:
+  ALPINE_VERSION: "3.24"
+  # armv7, not armhf. Alpine's armv7 port is what these boards are, and it is
+  # the only arch its generic kernel is built for.
+  ALPINE_ARCH: "armv7"
+  IMAGE_SIZE: "3500M"
+  # Identical to the Raspberry Pi build: cards in the field have this geometry
+  # and the upgrade client assumes it.
+  BOOT_SIZE: "257MiB"
+  SLOT_A_END: "1793MiB"
+  SLOT_B_END: "3329MiB"
+  # linux-lts depends on linux-firmware-any. The full linux-firmware set is
+  # ~840 MiB installed, which does fit the 1536 MiB slot (measured: a Stage 1
+  # rootfs is only 128 MiB), so the slot is NOT the binding constraint. The
+  # constraint is the upgrade download: pistar-upgrade fetches the compressed
+  # rootfs into /data/tmp, and on a small card /data has little room. Shipping
+  # all of linux-firmware would make routine upgrades impossible on those
+  # cards. A measured per-vendor subset for USB WiFi dongles is still to be
+  # chosen.
+  #
+  # linux-firmware-none satisfied that dependency with NOTHING, which is what these
+  # images shipped with: a kernel module for every WiFi chipset going and not one of
+  # them able to load its firmware.
+  #
+  # USB only. Nothing else can be plugged into these boards - there is no PCIe on
+  # any of them and the onboard parts are SDIO or SoC - so the list below is derived
+  # from the USB wireless drivers the kernel actually ships, not from vendor names:
+  #
+  #   rt2800usb rt73usb rt2500usb  -> other 5.4M   (rt2870/rt73/rt2860, and p54usb)
+  #   mt7601u mt76x0u mt76x2u      -> mediatek 28.2M (also MT7921AU/MT7922)
+  #   rtl8192cu                    -> rtlwifi 0.6M
+  #   rtw88_8821cu/8723du/8821au   -> rtw88 0.4M
+  #   rtw89_8852bu                 -> rtw89 5.0M
+  #   ath9k_htc                    -> ath9k_htc 0.1M (AR9271/AR7010)
+  #   ath6kl_usb                   -> ath6k 0.7M
+  #   ath10k_usb                   -> ath10k 8.8M   (QCA9377)
+  #   usb8xxx libertas_tf_usb      -> libertas 1.4M
+  #   rsi_usb                      -> rsi 0.6M
+  #   r8152 (wired, not WiFi)      -> rtl_nic 0.1M  (RTL8153: the Odroid's own NIC)
+  #                                               ------
+  #                                                51.3M
+  #
+  # Ralink was the important catch: rt2800usb covers the RT5370-class sticks and
+  # its firmware lives in linux-firmware-other, which is not a name anyone would
+  # guess from the driver.
+  #
+  # Excluded because no USB driver in this kernel uses them: brcm 7.8M, cypress
+  # 4.9M, ti-connectivity 5.0M, wfx 0.3M, nxp 0.9M, qca 2.3M (SDIO/SPI/PCIe
+  # onboard parts), mwl8k and mwlwifi 0.4M each (PCIe), intel 116.1M (PCIe/CNVi),
+  # ath11k 22.5M and ath12k 15.9M (PCIe cards). Bluetooth is not WiFi and nothing
+  # here uses it: rtl_bt 0.8M, ar3k 0.3M.
+  #
+  # mrvl is the one deliberate omission with a real USB driver behind it:
+  # mwifiex_usb exists, but the package is 77.3M and is mostly Octeon crypto and
+  # PCIe parts - more than everything above put together, for one rare stick.
+  #
+  # Firmware cannot help two onboard parts: the Orange Pi Zero's XR819 needs the
+  # out-of-tree xradio driver, and wired Ethernet on the Allwinner boards is a
+  # module-loading matter - see NETWORK_MODULES.
+  FIRMWARE_PACKAGES: "linux-firmware-other linux-firmware-mediatek linux-firmware-rtlwifi linux-firmware-rtw88 linux-firmware-rtw89 linux-firmware-ath9k_htc linux-firmware-ath6k linux-firmware-ath10k linux-firmware-libertas linux-firmware-rsi linux-firmware-rtl_nic"
+
+concurrency:
+  group: build-image
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      boards: ${{ steps.pick.outputs.boards }}
+      version: ${{ steps.version.outputs.version }}
+      build_date: ${{ steps.version.outputs.build_date }}
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        # Tags are needed to work out the next revision number.
+        fetch-depth: 0
+
+    - name: Pick the boards to build
+      id: pick
+      run: |
+        # The Exynos board is keyed odroid-xu4, not odroid-xu3: one image serves
+        # XU3, XU3-Lite, XU4, HC1 and HC2, and the XU4 is the one people have.
+        # Its Hardkernel bl1/bl2/tzsw blobs, which Alpine does not ship, are
+        # fetched from Hardkernel's own tree at a pinned commit and checked
+        # against SHA256 sums - see UBOOT_BLOB_* in the board config.
+        ALL="nanopi-neo orangepi-zero odroid-xu4"
+        REQUESTED='${{ github.event.inputs.boards }}'
+        case "${REQUESTED:-all}" in
+          all|'') PICKED="$ALL" ;;
+          *) PICKED="$REQUESTED" ;;
+        esac
+        for b in $PICKED; do
+          [ -f "boot/boards/$b.conf" ] || { echo "no such board: $b"; exit 1; }
+        done
+        echo "Building: $PICKED"
+        echo "boards=$(printf '%s' "$PICKED" | jq -R -c 'split(" ")')" >> "$GITHUB_OUTPUT"
+
+    - name: Set build date and version
+      id: version
+      run: |
+        # Computed ONCE here, not per matrix leg. Every board in a build shares
+        # one version, one tag and one release, so each board's manifest is
+        # reachable at releases/latest/download/manifest-<board>.txt - which is
+        # exactly what the UPDATE_URL written into /etc/pistar-os.conf expects.
+        BUILD_DATE=$(date -u +'%Y-%m-%d')
+        DATE_PREFIX=$(date -u +'%Y.%m.%d')
+        LAST_RR=$(git ls-remote --tags origin "refs/tags/${DATE_PREFIX}.*" | \
+                  sed -n "s|.*refs/tags/${DATE_PREFIX}\.\([0-9][0-9]*\)$|\1|p" | \
+                  sort -n | tail -1)
+        VERSION="${DATE_PREFIX}.$(( ${LAST_RR:-0} + 1 ))"
+        echo "Version: ${VERSION}"
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        echo "build_date=$BUILD_DATE" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    strategy:
+      # One board failing must not cancel the others.
+      fail-fast: false
+      matrix:
+        board: ${{ fromJSON(needs.prepare.outputs.boards) }}
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v6
+
+    - name: Load board configuration
+      run: |
+        set -eu
+        . "boot/boards/${{ matrix.board }}.conf"
+        {
+          echo "BOARD=$BOARD"
+          echo "DESCRIPTION=$DESCRIPTION"
+          echo "DTB=$DTB"
+          echo "UBOOT_SOURCE=$UBOOT_SOURCE"
+          echo "UBOOT_IMAGE=$UBOOT_IMAGE"
+          echo "UBOOT_SEEK_BYTES=${UBOOT_SEEK_BYTES:-}"
+          echo "UBOOT_DEFCONFIG=${UBOOT_DEFCONFIG:-}"
+          echo "UBOOT_VERSION=${UBOOT_VERSION:-}"
+          echo "UBOOT_PACKAGE=${UBOOT_PACKAGE:-}"
+          echo "WATCHDOG_MODULE=${WATCHDOG_MODULE:-}"
+          echo "WIRINGPI_PACKAGE=${WIRINGPI_PACKAGE:-}"
+          echo "NETWORK_MODULES=${NETWORK_MODULES:-}"
+          echo "UBOOT_MAX_BYTES=${UBOOT_MAX_BYTES:-}"
+          echo "UBOOT_BLOB_REPO=${UBOOT_BLOB_REPO:-}"
+          echo "UBOOT_BLOB_COMMIT=${UBOOT_BLOB_COMMIT:-}"
+          echo "UBOOT_BLOB_DIR=${UBOOT_BLOB_DIR:-}"
+          echo "UBOOT_BLOBS=${UBOOT_BLOBS:-}"
+          echo "UBOOT_ENV_ZERO_SECTOR=${UBOOT_ENV_ZERO_SECTOR:-}"
+          echo "UBOOT_ENV_ZERO_COUNT=${UBOOT_ENV_ZERO_COUNT:-}"
+          echo "CONSOLE=${CONSOLE:-ttyS0,115200}"
+          echo "CONSOLE_TTY=$(echo "${CONSOLE:-ttyS0,115200}" | cut -d, -f1)"
+          echo "EXTRA_BOOTARGS=${EXTRA_BOOTARGS:-}"
+          echo "DTB_DROP_PROPS=${DTB_DROP_PROPS:-}"
+          echo "DTB_DROP_PROPS_OPTIONAL=${DTB_DROP_PROPS_OPTIONAL:-}"
+          echo "DTB_EXTRA=${DTB_EXTRA:-}"
+          echo "DTB_ENABLE_NODES=${DTB_ENABLE_NODES:-}"
+          echo "DTB_SET_PROPS=${DTB_SET_PROPS:-}"
+          echo "EXTRA_MODULES=${EXTRA_MODULES:-}"
+          echo "DTB_ENABLE_UARTS=${DTB_ENABLE_UARTS:-}"
+          echo "EMMC_BOOT_PART=${EMMC_BOOT_PART:-}"
+          echo "EMMC_BOOT_SHIFT=${EMMC_BOOT_SHIFT:-}"
+          echo "EMMC_BOOT_SECTORS=${EMMC_BOOT_SECTORS:-}"
+          echo "EMMC_ENV_SECTOR=${EMMC_ENV_SECTOR:-}"
+          echo "EMMC_ENV_COUNT=${EMMC_ENV_COUNT:-}"
+        } >> "$GITHUB_ENV"
+
+    - name: Take the build date and version from prepare
+      run: |
+        echo "BUILD_DATE=${{ needs.prepare.outputs.build_date }}" >> "$GITHUB_ENV"
+        echo "VERSION=${{ needs.prepare.outputs.version }}" >> "$GITHUB_ENV"
+
+    - name: Install build dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          qemu-user-static binfmt-support parted dosfstools e2fsprogs \
+          u-boot-tools xz-utils curl jq rsync
+
+    - name: Set up QEMU for ARM emulation
+      run: |
+        sudo update-binfmts --enable qemu-arm
+
+    - name: Run the shell test suite
+      run: |
+        # These cover the naming rules and slot selection that decide whether a
+        # board boots. Cheap, and a failure here means the image is not worth
+        # building.
+        sh tests/test-bootslot.sh
+        sh tests/test-slotswitch.sh
+        sh tests/test-upgrade-url.sh
+        sudo sh tests/test-loopdev.sh
+
+    - name: Obtain U-Boot
+      run: |
+        set -eu
+        mkdir -p uboot-out
+        if [ "$UBOOT_SOURCE" = "alpine" ]; then
+          echo "Fetching $UBOOT_PACKAGE from Alpine..."
+          REPO="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION}/main/${ALPINE_ARCH}"
+          curl -sfL "$REPO/APKINDEX.tar.gz" -o APKINDEX.tar.gz
+          tar -xzf APKINDEX.tar.gz APKINDEX
+          PKGVER=$(awk -v p="$UBOOT_PACKAGE" '
+            $0 == "P:" p { found = 1; next }
+            found && /^V:/ { sub(/^V:/, ""); print; exit }
+          ' APKINDEX)
+          [ -n "$PKGVER" ] || { echo "::error::$UBOOT_PACKAGE not found in $REPO"; exit 1; }
+          echo "  $UBOOT_PACKAGE-$PKGVER"
+          curl -sfL "$REPO/${UBOOT_PACKAGE}-${PKGVER}.apk" -o uboot.apk
+          tar -xzf uboot.apk -C uboot-out "$UBOOT_IMAGE" 2>/dev/null \
+            || { echo "::error::$UBOOT_IMAGE not in the package"; tar -tzf uboot.apk | grep -i u-boot | head -20; exit 1; }
+          cp "uboot-out/$UBOOT_IMAGE" uboot-out/bootloader.bin
+        else
+          echo "Building U-Boot $UBOOT_VERSION for $UBOOT_DEFCONFIG..."
+          # libgnutls28-dev and uuid-dev are for tools/mkeficapsule, which the
+          # host tools target builds unconditionally even though a sunxi board
+          # never uses EFI capsules.
+          sudo apt-get install -y gcc-arm-linux-gnueabihf device-tree-compiler \
+            bison flex libssl-dev bc python3-setuptools swig python3-dev \
+            libgnutls28-dev uuid-dev
+          git clone --quiet --depth 1 --branch "$UBOOT_VERSION" \
+            https://source.denx.de/u-boot/u-boot.git u-boot-src
+          make -C u-boot-src "$UBOOT_DEFCONFIG" CROSS_COMPILE=arm-linux-gnueabihf-
+          make -C u-boot-src -j"$(nproc)" CROSS_COMPILE=arm-linux-gnueabihf-
+          cp "u-boot-src/$UBOOT_IMAGE" uboot-out/bootloader.bin
+        fi
+        ls -l uboot-out/bootloader.bin
+        # It must fit before the first partition, which starts at 1 MiB.
+        SIZE=$(stat -c%s uboot-out/bootloader.bin)
+        END=$(( ${UBOOT_SEEK_BYTES:-8192} + SIZE ))
+        echo "Bootloader occupies bytes ${UBOOT_SEEK_BYTES:-8192}..${END}; P1 starts at 1048576"
+        if [ "$END" -ge 1048576 ]; then
+          echo "::error::bootloader would overwrite the boot partition"
+          exit 1
+        fi
+        # Exynos: BL2 loads a fixed number of bytes from the U-Boot sector, and
+        # the blob that follows sits immediately after that window. A U-Boot
+        # larger than the window would be truncated by BL2 and would also run
+        # into the next blob, so refuse rather than ship a board that may or may
+        # not come up.
+        if [ -n "${UBOOT_MAX_BYTES:-}" ] && [ "$SIZE" -gt "$UBOOT_MAX_BYTES" ]; then
+          echo "::error::u-boot.bin is $SIZE bytes; BL2 only loads $UBOOT_MAX_BYTES"
+          exit 1
+        fi
+
+    - name: Fetch signed bootloader blobs
+      if: env.UBOOT_BLOBS != ''
+      run: |
+        set -eu
+        # Exynos boots iROM -> signed BL1 -> BL2 -> U-Boot -> TrustZone blob.
+        # Alpine does not redistribute these, so they come from Hardkernel's own
+        # tree, pinned to a commit and verified against the SHA256 sums in the
+        # board file. A moved branch, a replaced file or a truncated download
+        # fails the build instead of producing an image whose bootloader nobody
+        # has checked.
+        mkdir -p blobs
+        for spec in $UBOOT_BLOBS; do
+          name=${spec%%:*}
+          rest=${spec#*:}
+          want=${rest#*:}
+          url="https://raw.githubusercontent.com/${UBOOT_BLOB_REPO}/${UBOOT_BLOB_COMMIT}/${UBOOT_BLOB_DIR}/${name}"
+          curl -fsSL --max-time 120 -o "blobs/$name" "$url"
+          got=$(sha256sum "blobs/$name" | cut -d' ' -f1)
+          if [ "$got" != "$want" ]; then
+            echo "::error::$name sha256 mismatch: expected $want, got $got"
+            exit 1
+          fi
+          printf '  %-34s %7d bytes  sha256 ok\n' "$name" "$(stat -c%s "blobs/$name")"
+        done
+
+    - name: Generate boot.scr for this board
+      run: |
+        sh boot/mkbootscr.sh "$BOARD" boot-out
+        mkimage -l boot-out/boot.scr
+
+    - name: Create 4-partition image
+      run: |
+        truncate -s "${IMAGE_SIZE}" pistar-os.img
+        parted -s pistar-os.img \
+          mklabel msdos \
+          mkpart primary fat32 1MiB "${BOOT_SIZE}" \
+          mkpart primary ext4 "${BOOT_SIZE}" "${SLOT_A_END}" \
+          mkpart primary ext4 "${SLOT_A_END}" "${SLOT_B_END}" \
+          mkpart primary ext4 "${SLOT_B_END}" 100%
+        parted -s pistar-os.img unit MiB print
+
+    - name: Write the bootloader
+      run: |
+        # Before the filesystems, so a mistake here cannot be masked by them.
+        # seek_bytes keeps the offset exact without a 1-byte block size.
+        sudo dd if=uboot-out/bootloader.bin of=pistar-os.img \
+          bs=64k oflag=seek_bytes seek="${UBOOT_SEEK_BYTES:-8192}" \
+          conv=notrunc,fsync status=none
+        echo "Bootloader written at offset ${UBOOT_SEEK_BYTES:-8192}"
+        # Exynos blobs, each at the sector Hardkernel's own sd_fusing.sh uses.
+        # Written after U-Boot so that, where the vendor layout has bl1 running
+        # a few bytes into bl2's sector, the result is byte-identical to what
+        # that script produces.
+        if [ -n "${UBOOT_BLOBS:-}" ]; then
+          for spec in $UBOOT_BLOBS; do
+            name=${spec%%:*}
+            sector=$(echo "$spec" | cut -d: -f2)
+            sudo dd if="blobs/$name" of=pistar-os.img bs=512 seek="$sector" \
+              conv=notrunc,fsync status=none
+            echo "  $name -> sector $sector"
+          done
+        fi
+        if [ -n "${UBOOT_ENV_ZERO_SECTOR:-}" ]; then
+          sudo dd if=/dev/zero of=pistar-os.img bs=512 \
+            seek="$UBOOT_ENV_ZERO_SECTOR" count="${UBOOT_ENV_ZERO_COUNT:-32}" \
+            conv=notrunc,fsync status=none
+          echo "  u-boot env zeroed at sector $UBOOT_ENV_ZERO_SECTOR"
+        fi
+        # The partition table must have survived it.
+        parted -s pistar-os.img print >/dev/null && echo "Partition table intact"
+
+    - name: Set up loop device and format partitions
+      run: |
+        LOOP=$(sudo losetup -fP --show pistar-os.img)
+        echo "LOOP=$LOOP" >> "$GITHUB_ENV"
+        for i in $(seq 1 10); do
+          [ -b "${LOOP}p4" ] && break
+          sudo partprobe "$LOOP" 2>/dev/null || true
+          sleep 1
+        done
+        # The labels are load-bearing here: these boards boot
+        # root=LABEL=rootfs-a|b, because the busybox mount in Alpine's
+        # initramfs cannot resolve PARTUUID.
+        sudo mkfs.vfat -F 32 -n BOOT "${LOOP}p1"
+        sudo mkfs.ext4 -q -L rootfs-a "${LOOP}p2"
+        sudo mkfs.ext4 -q -L rootfs-b "${LOOP}p3"
+        sudo mkfs.ext4 -q -L data "${LOOP}p4"
+        sudo mkdir -p /mnt/boot /mnt/root /mnt/data
+        sudo mount "${LOOP}p1" /mnt/boot
+        sudo mount "${LOOP}p2" /mnt/root
+        sudo mount "${LOOP}p4" /mnt/data
+
+    - name: Install Alpine Linux rootfs
+      run: |
+        set -eu
+        MIRROR="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION}"
+        FILE=$(curl -sfL "${MIRROR}/releases/${ALPINE_ARCH}/" | \
+               sed -n 's/.*href="\(alpine-minirootfs-[0-9.]*-'"${ALPINE_ARCH}"'\.tar\.gz\)".*/\1/p' | \
+               sort -V | tail -1)
+        [ -n "$FILE" ] || { echo "::error::no minirootfs found for ${ALPINE_ARCH}"; exit 1; }
+        echo "Using $FILE"
+        curl -sfL -o "$FILE" "${MIRROR}/releases/${ALPINE_ARCH}/${FILE}"
+        sudo tar -xzf "$FILE" -C /mnt/root/
+        sudo cp /usr/bin/qemu-arm-static /mnt/root/usr/bin/
+
+    - name: Configure Alpine base system
+      run: |
+        sudo cp /etc/resolv.conf /mnt/root/etc/resolv.conf
+        # Checked here, on the host, where the board configuration actually is.
+        # The setup script runs inside the chroot and only sees what
+        # alpine-build-env exports to it, so a check written in there cannot
+        # see this and would fail after a full rootfs had been installed.
+        [ -n "$WIRINGPI_PACKAGE" ] || { echo "::error::no WIRINGPI_PACKAGE for $BOARD"; exit 1; }
+
+        sudo tee /mnt/root/etc/alpine-build-env >/dev/null << ENV_EOF
+        export ALPINE_VERSION="${ALPINE_VERSION}"
+        export FIRMWARE_PACKAGES="${FIRMWARE_PACKAGES}"
+        export WATCHDOG_MODULE="${WATCHDOG_MODULE}"
+        export WIRINGPI_PACKAGE="${WIRINGPI_PACKAGE}"
+        export NETWORK_MODULES="${NETWORK_MODULES}"
+        export EXTRA_MODULES="${EXTRA_MODULES}"
+        export BOARD="${BOARD}"
+        export CONSOLE_TTY="${CONSOLE_TTY}"
+        ENV_EOF
+
+        sudo mount -t proc none /mnt/root/proc
+        sudo mount -t sysfs none /mnt/root/sys
+        sudo mount -o bind /dev /mnt/root/dev
+        sudo mount -o bind /dev/pts /mnt/root/dev/pts || true
+
+        cat << 'EOF' | sudo tee /mnt/root/setup-alpine.sh >/dev/null
+        #!/bin/sh
+        set -e
+        . /etc/alpine-build-env
+
+        echo "nameserver 1.1.1.1" > /etc/resolv.conf
+
+        # Only Alpine's own repositories. Pi-Star's package repositories have no
+        # armv7 index yet, and nothing in a Stage 1 image needs them.
+        cat > /etc/apk/repositories << REPOS
+        https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION}/main
+        https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION}/community
+        REPOS
+
+        apk update
+        # Bring the minirootfs snapshot up to date, so a hotspot's first
+        # scheduled update is not a libc replacement needing a reboot.
+        apk upgrade
+
+        # dosfstools is here for pistar-emmc-install, which creates a FAT boot
+        # partition at runtime. Busybox has a mkfs.vfat applet, but U-Boot's FAT
+        # driver is what has to read the result, and a boot partition it cannot
+        # parse fails with the board simply not starting.
+        apk add --no-cache \
+          alpine-base \
+          openrc \
+          util-linux \
+          e2fsprogs \
+          e2fsprogs-extra \
+          parted \
+          dosfstools \
+          dropbear \
+          libc6-compat \
+          wpa_supplicant \
+          wireless-tools \
+          wireless-regdb \
+          iw \
+          ca-certificates \
+          ca-certificates-bundle \
+          openssl \
+          sudo \
+          tzdata \
+          dhcpcd
+
+        # The kernel, exactly as Alpine ships it. No repackaging, so security
+        # updates arrive from Alpine directly. Installing it triggers mkinitfs,
+        # whose default features already cover mmc, ext4 and usb.
+        apk add --no-cache ${FIRMWARE_PACKAGES} linux-lts
+
+        # ---------------------------------------------------------------
+        # The Pi-Star packages, taken straight from apk.pistar.uk's armhf
+        # repository - the same packages the Raspberry Pi images install.
+        #
+        # These boards run an armv7 kernel because that is the only arch
+        # Alpine builds linux-lts for, but armhf code runs perfectly well on
+        # ARMv7 hardware, and apk can hold both arches in one root. That
+        # avoids publishing a second copy of every package, which the
+        # repository has no room for, and avoids repacking kernels the way
+        # the Raspberry Pi build has to.
+        #
+        # Three details matter and all three are load-bearing:
+        #   1. armv7 must be the FIRST line of /etc/apk/arch. It is arches[0],
+        #      which sets $APK_ARCH and is what a plain repository line gets
+        #      expanded with.
+        #   2. The armhf repository goes LAST. On a name-and-version tie apk
+        #      picks by repository order and there is no arch tiebreak, so a
+        #      package present in both must resolve to the Alpine one.
+        #   3. The index file is named in full. That stops apk appending its
+        #      own arch to the path, so payloads come from the armhf tree that
+        #      exists rather than an armv7 one that does not.
+        # Alpine's own armhf mirror is deliberately NOT added: musl exists in
+        # both and the two copies would fight over /lib/ld-musl-armhf.so.1.
+        wget -q -O /etc/apk/keys/hamradio.rsa.pub https://apk.pistar.uk/hamradio.rsa.pub
+        printf 'armv7\narmhf\n' > /etc/apk/arch
+        # noarch carries musl-armhf-compat, which declares the soname armv7 musl
+        # provides but does not advertise; armhf carries everything else. Both
+        # indexes are named in full and both come after Alpine's own.
+        echo "https://apk.pistar.uk/v${ALPINE_VERSION}/community/noarch/APKINDEX.tar.gz" >> /etc/apk/repositories
+        echo "https://apk.pistar.uk/v${ALPINE_VERSION}/community/armhf/APKINDEX.tar.gz" >> /etc/apk/repositories
+        # raspine.pistar.uk carries the hardware watchdog and the dhcpcd
+        # source-routing hook, which the Raspberry Pi build installs from here too.
+        # It matters more than it looks: pistar-mcp drops a file into
+        # /etc/raspine-watchdog.d/ expecting raspine-watchdog to consume it, so
+        # leaving this repository out gives an image where the MCP has registered
+        # with a watchdog that was never installed. armhf only, and named in full
+        # for the same reason as the lines above.
+        wget -q -O /etc/apk/keys/raspine.rsa.pub https://raspine.pistar.uk/raspine.rsa.pub
+        echo "https://raspine.pistar.uk/v${ALPINE_VERSION}/community/armhf/APKINDEX.tar.gz" >> /etc/apk/repositories
+        apk update
+
+        # On its own line and first: this is what makes every armhf package
+        # installable, and a single apk add would leave the ordering to apk.
+        apk add --no-cache musl-armhf-compat
+
+        # Pin this board's GPIO library before pi-star, for the same reason the
+        # Raspberry Pi build pins its own: MMDVM-Display depends on
+        # so:libwiringPi.so, a soname rather than a package name, and every
+        # wiringPi package provides it - the libraries carry an unversioned
+        # soname so that each can publish its own version. Resolved freely, apk
+        # could satisfy it with the Raspberry Pi library, which would leave a Pi
+        # pin map driving this board - MMDVM-Display would talk to the wrong
+        # GPIO lines and the display would simply not work, with nothing in the
+        # logs to say why.
+        [ -n "$WIRINGPI_PACKAGE" ] || { echo "::error::no WIRINGPI_PACKAGE for $BOARD"; exit 1; }
+        apk add --no-cache "$WIRINGPI_PACKAGE"
+
+        # Hardware watchdog and source routing, matching the Raspberry Pi build.
+        # raspine-watchdog brings its own init scripts and enables itself; the
+        # kernel module it drives is the board's own - see WATCHDOG_MODULE in the
+        # board configuration, loaded via /etc/modules.
+        apk add --no-cache raspine-watchdog raspine-netroute
+
+        apk add --no-cache pi-star
+
+        update-ca-certificates
+
+        rc-update add devfs sysinit
+        rc-update add dmesg sysinit
+        rc-update add hwdrivers sysinit
+        rc-update add mdev sysinit
+        rc-update add modules boot
+        rc-update add sysctl boot
+        rc-update add hostname boot
+        rc-update add bootmisc boot
+        rc-update add localmount boot
+        rc-update add fsck boot
+        rc-update del hwclock boot 2>/dev/null || true
+        rc-update add swclock boot
+        rc-update add syslog boot
+        rc-update add networking boot
+        # dropbear is deliberately not started at boot: SSH stays off until
+        # enable_ssh=true in pistar-config.txt.
+        rc-update add wpa_supplicant boot
+        rc-update add dhcpcd boot
+        rc-update add crond default
+        # ntpd keeps the clock set: these boards have no RTC at all, so without
+        # it every boot starts at the image's build date.
+        rc-update add ntpd default
+
+        echo "pi-star" > /etc/hostname
+        cat > /etc/hosts << HOSTS
+        127.0.0.1   localhost localhost.localdomain
+        127.0.1.1   pi-star
+        HOSTS
+
+        adduser -D -s /bin/sh pi-star
+        addgroup pi-star wheel
+        echo "pi-star:raspberry" | chpasswd
+        echo "%wheel ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/wheel
+        passwd -l root
+
+        mkdir -p /etc/conf.d
+        echo 'DROPBEAR_OPTS="-s"' > /etc/conf.d/dropbear
+        echo 'wpa_supplicant_args="-q"' > /etc/conf.d/wpa_supplicant
+        echo 'NTPD_OPTS="-N -p pool.ntp.org -p time.cloudflare.com"' > /etc/conf.d/ntpd
+
+        # Serial console. These boards have no HDMI worth relying on and the
+        # NanoPi Neo has none at all, so the UART is the console of record.
+        # An empty CONSOLE_TTY would make the guard below test for "^::", which
+        # matches inittab's own ::sysinit: lines, so the getty would be skipped
+        # and the board would come up with no way to log in. Refuse instead.
+        [ -n "$CONSOLE_TTY" ] || { echo "CONSOLE_TTY is empty"; exit 1; }
+        grep -q "^${CONSOLE_TTY}::" /etc/inittab || \
+          echo "${CONSOLE_TTY}::respawn:/sbin/getty -L 115200 ${CONSOLE_TTY} vt100" >> /etc/inittab
+
+        # mdev matches these as anchored regexes, so ttyS[0-9]* does NOT match
+        # ttySAC2 - Exynos names its UARTs ttySAC0..3 via the Samsung driver.
+        # Unlike the Pi, where the hat and the console contend for the single UART,
+        # these boards have a dedicated console UART and separate header UARTs, so a
+        # modem on a header port needs dialout access to a ttySAC node.
+        sed -i '/# fallback for any!device/i\# Allow Dialout to use the serial ports\nttyS[0-9]*          root:dialout 0660\nttySAC[0-9]*        root:dialout 0660\n\n# For I2C devices\ni2c-[0-9]*          root:dialout 0660\n' /etc/mdev.conf
+
+        mkdir -p /boot/firmware /var/log /usr/local/bin /home/pi-star
+        chown pi-star:pi-star /home/pi-star
+
+        cat >> /etc/modules << MODULES
+        i2c-dev
+        ledtrig-heartbeat
+        MODULES
+
+        # ledtrig-heartbeat drives the board's status LED at a rate that follows
+        # load average, which is the only sign of life a headless hotspot gives
+        # without a console: a lit LED says powered, a beating one says the
+        # kernel is still scheduling. The NanoPi Neo and the Odroid XU4 both ask
+        # for this trigger in their own device trees, and the Orange Pi Zero is
+        # given it via DTB_SET_PROPS, but the trigger is a module on this kernel
+        # (CONFIG_LEDS_TRIGGER_HEARTBEAT=m) and nothing autoloads it - so every
+        # board sits at trigger=none until it is listed here. The LED class
+        # applies a stored default trigger when the trigger registers, so
+        # loading it this late still works.
+
+        # The reset handler. On these SoCs the watchdog is how the machine is
+        # reset, and it is a module, so without this "reboot" halts the board
+        # instead of restarting it. Both the first-boot /data resize and the
+        # A/B upgrade reboot, so a board that cannot reboot is a board that
+        # strands itself part way through either one.
+        if [ -n "$WATCHDOG_MODULE" ]; then
+        	echo "$WATCHDOG_MODULE" >> /etc/modules
+        	echo "Reset handler module: $WATCHDOG_MODULE"
+        fi
+
+        # Networking. The Raspberry Pi images do not need an Ethernet entry here
+        # because the Foundation kernel builds its MAC driver in; on these boards
+        # every one of them is a module. The wired MAC on the Allwinner boards is a
+        # platform device from the device tree, and busybox mdev does not reliably
+        # coldplug a modalias for those, so nothing ever loads dwmac-sun8i and the
+        # board comes up with no eth0 at all - drivers present, none bound.
+        #
+        # cfg80211 and rfkill are here for the same reason production lists them:
+        # USB WiFi sticks autoload their own driver from a USB modalias, which mdev
+        # does handle, but they need the 802.11 stack underneath to be up.
+        if [ -n "$NETWORK_MODULES" ]; then
+        	for m in $NETWORK_MODULES; do
+        		echo "$m" >> /etc/modules
+        	done
+        	echo "Network modules: $NETWORK_MODULES"
+        fi
+
+        # Anything else a board needs loaded that nothing autoloads for it. The
+        # Odroid's status LED is the case this exists for: it is driven by a PWM
+        # rather than a GPIO, so it needs the Samsung PWM driver under it and
+        # leds-pwm to bind the LED class on top, and both are modules. The
+        # Allwinner boards need no entry - leds-gpio autoloads there, confirmed
+        # on hardware - and a module that would have autoloaded anyway is
+        # harmless here, just redundant.
+        if [ -n "$EXTRA_MODULES" ]; then
+        	for m in $EXTRA_MODULES; do
+        		echo "$m" >> /etc/modules
+        	done
+        	echo "Extra modules: $EXTRA_MODULES"
+        fi
+
+        echo "Alpine base system configured"
+        EOF
+
+        sudo chmod +x /mnt/root/setup-alpine.sh
+        sudo chroot /mnt/root /setup-alpine.sh
+        sudo rm /mnt/root/setup-alpine.sh /mnt/root/etc/alpine-build-env
+
+        sudo umount /mnt/root/dev/pts 2>/dev/null || true
+        sudo umount /mnt/root/dev
+        sudo umount /mnt/root/sys
+        sudo umount /mnt/root/proc
+
+    - name: Verify the kernel and initramfs are present
+      run: |
+        set -eu
+        for f in vmlinuz-lts initramfs-lts; do
+          [ -f "/mnt/root/boot/$f" ] || { echo "::error::/boot/$f missing"; exit 1; }
+        done
+        [ -f "/mnt/root/boot/dtbs-lts/$DTB" ] || {
+          echo "::error::device tree $DTB not in the kernel package"
+          ls /mnt/root/boot/dtbs-lts/ | head -20
+          exit 1
+        }
+        for d in ${DTB_EXTRA:-}; do
+          [ -f "/mnt/root/boot/dtbs-lts/$d" ] || {
+            echo "::error::device tree $d not in the kernel package"
+            exit 1
+          }
+        done
+        ls -l /mnt/root/boot/vmlinuz-lts /mnt/root/boot/initramfs-lts \
+              "/mnt/root/boot/dtbs-lts/$DTB"
+        for d in ${DTB_EXTRA:-}; do
+          ls -l "/mnt/root/boot/dtbs-lts/$d"
+        done
+
+        # The reset handler must be named AND actually exist, or the board will
+        # halt instead of rebooting - and a board that cannot reboot cannot
+        # finish an A/B upgrade or the first-boot /data resize. A typo in a
+        # board file would otherwise only show up on hardware.
+        # A serial getty is the only way into these boards: there is no display
+        # worth relying on and the NanoPi Neo has none at all. This was silently
+        # lost once already, when CONSOLE_TTY was not exported into the chroot
+        # and the guard matched inittab's own "::sysinit:" lines.
+        grep -q "^${CONSOLE_TTY}::respawn:" /mnt/root/etc/inittab \
+          || { echo "::error::no getty on $CONSOLE_TTY in /etc/inittab"; exit 1; }
+        echo "Serial getty: $(grep "^${CONSOLE_TTY}::" /mnt/root/etc/inittab)"
+
+        [ -n "$WATCHDOG_MODULE" ] || { echo "::error::no WATCHDOG_MODULE for $BOARD"; exit 1; }
+        grep -qx "$WATCHDOG_MODULE" /mnt/root/etc/modules \
+          || { echo "::error::$WATCHDOG_MODULE missing from /etc/modules"; exit 1; }
+        find /mnt/root/lib/modules /mnt/root/usr/lib/modules \
+             -name "${WATCHDOG_MODULE}.ko*" 2>/dev/null | grep -q . \
+          || { echo "::error::module ${WATCHDOG_MODULE}.ko not in the rootfs"; exit 1; }
+        echo "Reset handler $WATCHDOG_MODULE present and set to load at boot"
+
+    - name: Patch the device tree
+      if: env.DTB_DROP_PROPS != '' || env.DTB_ENABLE_NODES != '' || env.DTB_ENABLE_UARTS != '' || env.DTB_SET_PROPS != ''
+      run: |
+        set -eu
+        command -v fdtput >/dev/null 2>&1 \
+          || sudo apt-get install -y device-tree-compiler
+
+        # Patch the copies in the rootfs, not the ones already on FAT: this step
+        # runs before install_slot_boot stages slot A and before the rootfs
+        # tarball is made, so the image and every future A/B upgrade both get
+        # the patched trees. Every tree this image ships is patched, since any
+        # of them may be the one a board actually boots.
+        for dtb in $DTB $DTB_EXTRA; do
+          DTB_PATH="/mnt/root/boot/dtbs-lts/$dtb"
+          echo "--- $dtb ---"
+
+          for entry in ${DTB_DROP_PROPS:-}; do
+            node="${entry%%:*}"
+            prop="${entry##*:}"
+
+            # Refuse to pass silently if the tree changed shape under us. A
+            # property that is already absent means the board file no longer
+            # matches the kernel's DTB, and the reason for each deletion is a
+            # specific driver gap - quietly skipping it would ship an image
+            # that cannot mount its own root.
+            sudo fdtget "$DTB_PATH" "$node" "$prop" >/dev/null 2>&1 || {
+              echo "::error::$dtb: $node has no $prop - DTB_DROP_PROPS is stale for $BOARD"
+              exit 1
+            }
+            sudo fdtput -d "$DTB_PATH" "$node" "$prop"
+            sudo fdtget "$DTB_PATH" "$node" "$prop" >/dev/null 2>&1 \
+              && { echo "::error::$dtb: failed to delete $prop from $node"; exit 1; }
+            echo "  dropped $prop from $node"
+          done
+
+          # Properties that legitimately differ between boards in the family.
+          # The HC1 tree, for instance, gives its eMMC node no supplies at all.
+          for entry in ${DTB_DROP_PROPS_OPTIONAL:-}; do
+            node="${entry%%:*}"
+            prop="${entry##*:}"
+            if sudo fdtget "$DTB_PATH" "$node" "$prop" >/dev/null 2>&1; then
+              sudo fdtput -d "$DTB_PATH" "$node" "$prop"
+              echo "  dropped $prop from $node"
+            else
+              echo "  $node has no $prop (not present on this board)"
+            fi
+          done
+
+          # Buses the board brings out on its GPIO header that the kernel's
+          # tree leaves switched off. These nodes already reference their pin
+          # group, so status is the only thing missing. Nothing attaches a getty
+          # to any of this: the point is that a hat, an OLED or any other
+          # peripheral can be opened from userspace.
+          for node in ${DTB_ENABLE_NODES:-}; do
+            sudo fdtget "$DTB_PATH" "$node" status >/dev/null 2>&1 || {
+              echo "::error::$dtb: no node $node - DTB_ENABLE_NODES is stale for $BOARD"
+              exit 1
+            }
+            # If it has no pin group of its own, flipping status gives a device
+            # whose pins are still muxed elsewhere - it would appear in /dev and
+            # never work. Those belong in DTB_ENABLE_UARTS, which wires the mux.
+            sudo fdtget "$DTB_PATH" "$node" pinctrl-0 >/dev/null 2>&1 || {
+              echo "::error::$dtb: $node has no pinctrl-0, so enabling it would not mux its pins"
+              exit 1
+            }
+            sudo fdtput -ts "$DTB_PATH" "$node" status okay
+            [ "$(sudo fdtget "$DTB_PATH" "$node" status)" = "okay" ] \
+              || { echo "::error::$dtb: $node did not come up okay"; exit 1; }
+            echo "  enabled $node"
+          done
+
+          # Properties the kernel's tree leaves out. Used where a board needs a
+          # property its upstream dts simply does not carry, rather than one
+          # that is present and wrong, so an existing value is treated as a
+          # conflict: if upstream has since set it, the board file should say
+          # so instead of silently overwriting whatever was chosen there.
+          for entry in ${DTB_SET_PROPS:-}; do
+            node="${entry%%:*}"
+            rest="${entry#*:}"
+            prop="${rest%%=*}"
+            val="${rest#*=}"
+            case "$entry" in
+              *:*=*) ;;
+              *) echo "::error::DTB_SET_PROPS entry is not node:prop=value: $entry"; exit 1 ;;
+            esac
+            # -p, because fdtget with a node and no property is a usage error
+            # rather than an existence check and would fail for every board.
+            sudo fdtget -p "$DTB_PATH" "$node" >/dev/null 2>&1 || {
+              echo "::error::$dtb: no node $node - DTB_SET_PROPS is stale for $BOARD"
+              exit 1
+            }
+            if sudo fdtget "$DTB_PATH" "$node" "$prop" >/dev/null 2>&1; then
+              echo "::error::$dtb: $node already has $prop - DTB_SET_PROPS is stale for $BOARD"
+              exit 1
+            fi
+            sudo fdtput -ts "$DTB_PATH" "$node" "$prop" "$val"
+            [ "$(sudo fdtget "$DTB_PATH" "$node" "$prop")" = "$val" ] \
+              || { echo "::error::$dtb: $node $prop did not take the value $val"; exit 1; }
+            echo "  set $node $prop = $val"
+          done
+
+          # Header UARTs. Unlike the i2c controllers these carry no pinctrl at
+          # all: the SoC dtsi defines the pin groups and leaves each board to
+          # reference the ones it actually brings out, so the mux has to be
+          # wired up as well as the status flipped. The pin group's phandle
+          # differs from tree to tree, so it is read out of the tree being
+          # patched and never hardcoded.
+          for entry in ${DTB_ENABLE_UARTS:-}; do
+            node="${entry%%:*}"
+            pins="${entry#*:}"
+            ph="$(sudo fdtget -t x "$DTB_PATH" "$pins" phandle 2>/dev/null)" || {
+              echo "::error::$dtb: pin group $pins has no phandle to reference"
+              exit 1
+            }
+            case "$ph" in 0x*) ;; *) ph="0x$ph" ;; esac
+            sudo fdtput -ts "$DTB_PATH" "$node" status okay
+            sudo fdtput -ts "$DTB_PATH" "$node" pinctrl-names default
+            sudo fdtput -t x "$DTB_PATH" "$node" pinctrl-0 "$ph"
+            [ "$(sudo fdtget "$DTB_PATH" "$node" status)" = "okay" ] \
+              && sudo fdtget "$DTB_PATH" "$node" pinctrl-0 >/dev/null 2>&1 \
+              || { echo "::error::$dtb: $node was not enabled"; exit 1; }
+            echo "  enabled $node muxed to $pins ($ph)"
+          done
+
+          # The result must still be a parseable tree, or the board gets a DTB
+          # U-Boot will load and the kernel cannot use.
+          sudo dtc -I dtb -O dts "$DTB_PATH" >/dev/null 2>&1 \
+            || { echo "::error::patched $dtb no longer parses"; exit 1; }
+        done
+        echo "every patched device tree parses OK"
+
+    - name: Configure networking
+      run: |
+        # Ported from the Raspberry Pi build. Without /etc/network/interfaces
+        # the networking service fails on every boot with "ifquery: could not
+        # parse /etc/network/interfaces", and nothing brings eth0 up.
+        #
+        # dhcpcd.conf lives in /etc/dhcpcd/ so it can be persisted on /data with
+        # the other /etc directories (Pi-Star MCP rewrites it for static
+        # addressing). /etc/dhcpcd.conf stays a symlink for dhcpcd.
+        sudo mkdir -p /mnt/root/etc/dhcpcd
+        sudo tee /mnt/root/etc/dhcpcd/dhcpcd.conf >/dev/null << 'EOF'
+        # Pi-Star OS dhcpcd configuration
+        hostname
+        clientid
+        persistent
+        option rapid_commit
+        option domain_name_servers, domain_name, domain_search, host_name
+        option classless_static_routes
+        option interface_mtu
+        require dhcp_server_identifier
+        slaac hwaddr
+        waitip 4
+        nohook wpa_supplicant
+        EOF
+        sudo ln -sf dhcpcd/dhcpcd.conf /mnt/root/etc/dhcpcd.conf
+
+        # The clock: these boards have no RTC, so a new card starts at the
+        # image's date and OpenRC warns about clock skew. ntpd keeps it set;
+        # this hook restarts ntpd whenever an address comes up, so the clock is
+        # corrected immediately rather than at ntpd's next poll.
+        sudo mkdir -p /mnt/root/usr/lib/dhcpcd/dhcpcd-hooks
+        sudo tee /mnt/root/usr/lib/dhcpcd/dhcpcd-hooks/30-time-sync >/dev/null << 'EOF'
+        #!/bin/sh
+        case "$reason" in
+        BOUND|BOUND6|REBIND|REBIND6|REBOOT|REBOOT6|STATIC|INFORM|INFORM6)
+            logger -t dhcpcd "Network up ($reason on $interface): setting the clock by NTP"
+            (rc-service --ifstarted ntpd restart >/dev/null 2>&1 &)
+            ;;
+        esac
+        EOF
+        sudo chmod +x /mnt/root/usr/lib/dhcpcd/dhcpcd-hooks/30-time-sync
+
+        # inet manual: dhcpcd does the addressing, ifupdown-ng only brings the
+        # link up. wlanN are listed for USB dongles; the NanoPi Neo has no
+        # onboard wireless and the Orange Pi Zero's XR819 has no mainline
+        # driver, so on these boards they are dongle-only.
+        sudo mkdir -p /mnt/root/etc/network
+        sudo tee /mnt/root/etc/network/interfaces >/dev/null << 'EOF'
+        auto lo
+        iface lo inet loopback
+
+        allow-hotplug eth0
+        iface eth0 inet manual
+
+        allow-hotplug eth1
+        iface eth1 inet manual
+
+        allow-hotplug wlan0
+        iface wlan0 inet manual
+
+        allow-hotplug wlan1
+        iface wlan1 inet manual
+        EOF
+
+        sudo mkdir -p /mnt/root/etc/wpa_supplicant
+        sudo tee /mnt/root/etc/wpa_supplicant/wpa_supplicant.conf >/dev/null << 'EOF'
+        ctrl_interface=/var/run/wpa_supplicant
+        ctrl_interface_group=0
+        update_config=1
+        country=GB
+        EOF
+
+        echo "--- /etc/network/interfaces ---"
+        cat /mnt/root/etc/network/interfaces
+        # It must actually parse, or networking fails on the board instead.
+        # Probe a named interface: ifquery has no -a, so asking for one printed
+        # its usage text, exited 1, and warned on every build about a file that
+        # was perfectly fine.
+        sudo chroot /mnt/root ifquery lo >/dev/null 2>&1 \
+          && echo "ifquery parses /etc/network/interfaces" \
+          || echo "::warning::ifquery could not parse /etc/network/interfaces"
+
+    - name: Apply Pi-Star OS overlay
+      run: |
+        sudo cp overlay/etc/fstab /mnt/root/etc/fstab
+        sudo cp overlay/usr/local/bin/pistar-upgrade /mnt/root/usr/local/bin/
+        sudo cp overlay/usr/local/bin/pistar-rollback /mnt/root/usr/local/bin/
+        sudo cp overlay/usr/local/bin/pistar-slot-info /mnt/root/usr/local/bin/
+        sudo cp overlay/usr/local/bin/pistar-config /mnt/root/usr/local/bin/
+        sudo chmod +x /mnt/root/usr/local/bin/pistar-*
+        sudo mkdir -p /mnt/root/usr/local/lib/pistar-os
+        sudo cp overlay/usr/local/lib/pistar-os/bootslot.sh /mnt/root/usr/local/lib/pistar-os/
+        # pistar-splash reads this path as a sentinel (see its "sentinel=" line);
+        # without it the splash service looks for a file that is not there.
+        sudo cp overlay/usr/local/lib/pistar-os/graphical-boot /mnt/root/usr/local/lib/pistar-os/
+
+        sudo cp overlay/etc/init.d/pistar-config /mnt/root/etc/init.d/
+        sudo cp overlay/etc/init.d/pistar-boot-watchdog /mnt/root/etc/init.d/
+        sudo cp overlay/etc/init.d/pistar-health-check /mnt/root/etc/init.d/
+        sudo cp overlay/etc/init.d/pistar-data-resize /mnt/root/etc/init.d/
+        sudo cp overlay/etc/init.d/pistar-bindmounts /mnt/root/etc/init.d/
+        sudo cp overlay/etc/init.d/pistar-cmdline-sync /mnt/root/etc/init.d/
+        sudo chmod +x /mnt/root/etc/init.d/pistar-*
+
+        sudo ln -s /etc/init.d/pistar-bindmounts /mnt/root/etc/runlevels/boot/pistar-bindmounts
+        sudo ln -s /etc/init.d/pistar-config /mnt/root/etc/runlevels/boot/pistar-config
+        sudo ln -s /etc/init.d/pistar-boot-watchdog /mnt/root/etc/runlevels/boot/pistar-boot-watchdog
+        sudo ln -s /etc/init.d/pistar-health-check /mnt/root/etc/runlevels/default/pistar-health-check
+        # After the health check, so only a slot that has proven it boots gets
+        # its command line rewritten. Without this a kernel argument added by a
+        # release would wait for a SECOND upgrade to be applied, because the
+        # installer is always the previous release's code - so in practice it
+        # would never arrive.
+        sudo ln -s /etc/init.d/pistar-cmdline-sync /mnt/root/etc/runlevels/default/pistar-cmdline-sync
+        sudo ln -s /etc/init.d/pistar-data-resize /mnt/root/etc/runlevels/boot/pistar-data-resize
+        # pistar-boot-layout is deliberately NOT installed: it migrates
+        # Raspberry Pi cards from the old shared boot layout and has no meaning
+        # on a board that has never had one.
+
+        # Board-specific overlay. Anything under overlay-boards/<board>/ lands
+        # only on that board's image, for tools that make no sense elsewhere -
+        # pistar-sd2mmc, for instance, which moves a system to eMMC and only
+        # the Odroid has one. The tool checks the hardware itself as well, so a
+        # copy taken off an image cannot misfire, but shipping it only where it
+        # applies keeps the other images honest about what they can do.
+        if [ -d "overlay-boards/$BOARD" ]; then
+          echo "Board overlay for $BOARD:"
+          (cd "overlay-boards/$BOARD" && find . -type f) | sed 's|^\.|  |'
+          sudo cp -a "overlay-boards/$BOARD/." /mnt/root/
+          if [ -d "overlay-boards/$BOARD/usr/local/bin" ]; then
+            for f in "overlay-boards/$BOARD"/usr/local/bin/*; do
+              [ -f "$f" ] || continue
+              sudo chmod +x "/mnt/root/usr/local/bin/$(basename "$f")"
+            done
+          fi
+        else
+          echo "No board-specific overlay for $BOARD"
+        fi
+
+        sudo mkdir -p /mnt/root/home /mnt/root/etc/dropbear \
+                      /mnt/root/etc/wpa_supplicant /mnt/root/data
+
+        # Platform and board identity for bootslot.sh, plus this repository's
+        # own update location. UPDATE_URL and MANIFEST_FILE are already
+        # variables in the upgrade client, so no client code changes are needed.
+        sudo tee /mnt/root/etc/pistar-os.conf >/dev/null << CONF
+        UPDATE_URL="https://github.com/${{ github.repository }}/releases/latest/download"
+        MANIFEST_FILE="manifest-${BOARD}.txt"
+        PISTAR_PLATFORM="uboot"
+        PISTAR_DTB="${DTB}"
+        PISTAR_DTB_EXTRA="${DTB_EXTRA}"
+        PISTAR_BOARD="${BOARD}"
+        PISTAR_EMMC_BOOT_PART="${EMMC_BOOT_PART}"
+        PISTAR_EMMC_BOOT_SHIFT="${EMMC_BOOT_SHIFT}"
+        PISTAR_EMMC_BOOT_SECTORS="${EMMC_BOOT_SECTORS}"
+        PISTAR_EMMC_ENV_SECTOR="${EMMC_ENV_SECTOR}"
+        PISTAR_EMMC_ENV_COUNT="${EMMC_ENV_COUNT}"
+        CONF
+        cat /mnt/root/etc/pistar-os.conf
+
+    - name: Configure the boot partition
+      run: |
+        set -eu
+        sudo cp boot-out/boot.scr /mnt/boot/boot.scr
+        sudo cp overlay/boot/firmware/slot.conf /mnt/boot/slot.conf
+        sudo sed -i "s/^SLOT_A_VERSION=.*/SLOT_A_VERSION=\"${VERSION}\"/" /mnt/boot/slot.conf
+
+        # A starting command line. install_slot_boot rewrites root= and adds
+        # rootflags=rw, so only the console belongs here.
+        # Not every board's debug UART is ttyS0. On Exynos the Samsung driver
+        # registers ttySAC*, and the Odroid XU3/XU4 device tree points
+        # stdout-path at serial2, i.e. ttySAC2. Booting with console=ttyS0 there
+        # gives a kernel with no console at all: it comes up silent, and
+        # panic=10 then reboots it, which looks exactly like a bootloader
+        # failure from the serial side.
+        printf 'bootargs=console=%s%s\n' "$CONSOLE" \
+          "${EXTRA_BOOTARGS:+ $EXTRA_BOOTARGS}" \
+          | sudo tee /mnt/boot/cmdline.txt >/dev/null
+
+        # State this release's extra kernel arguments inside the ROOTFS, beside
+        # its kernels, so that installing this release applies them. An upgrade
+        # regenerates the command line from the previous slot's cmdline.txt, so
+        # a parameter added here would otherwise reach freshly flashed cards
+        # only - which is exactly how a board came to be running without the
+        # iomem=relaxed its own board file sets. make_cmdline merges these by
+        # key and never overwrites one the line already has.
+        printf '%s\n' "${EXTRA_BOOTARGS:-}" \
+          | sudo tee /mnt/root/boot/cmdline-extra >/dev/null
+
+        # Stage slot A from the rootfs's /boot, onto FAT. U-Boot never reads
+        # the ext4 slots.
+        sudo env PISTAR_FW_DIR=/mnt/boot PISTAR_PLATFORM=uboot PISTAR_DTB="$DTB" \
+          PISTAR_DTB_EXTRA="$DTB_EXTRA" \
+          PISTAR_DISK=/dev/mmcblk0 sh -c '
+            set -e
+            . overlay/usr/local/lib/pistar-os/bootslot.sh
+            # Extras stated explicitly, by the path that means the same on both
+            # platforms, rather than relying on it happening to sit beside the
+            # kernels on this one.
+            install_slot_boot /mnt/root/boot A /mnt/boot/cmdline.txt \
+              "$(slot_extras_src /mnt/root)"
+            set_active_slot A
+            # A freshly built rootfs has never been shut down, so it carries no
+            # swclock stamp and its first boot would be dated from the openrc
+            # package instead of from this image. Strict here, unlike in
+            # pistar-upgrade: a build is the right place to notice.
+            seed_swclock /mnt/root
+          '
+        sudo rm -f /mnt/boot/cmdline.txt
+
+        # Every extra argument must have survived into the staged command
+        # line. A silent drop here is invisible until the board misbehaves in
+        # a way that looks like anything but a missing kernel parameter.
+        for arg in ${EXTRA_BOOTARGS:-}; do
+          grep -q -- " $arg\( \|$\)" /mnt/boot/slotA/cmdline.txt || {
+            echo "::error::$arg missing from the staged cmdline"; exit 1; }
+        done
+
+        # The clock stamp must exist and must be this build, not some file's
+        # date carried in by the tarball. Without it the board silently reverts
+        # to dating its first boot from the openrc package.
+        STAMP=/mnt/root/var/lib/misc/openrc-shutdowntime
+        sudo test -e "$STAMP" || {
+          echo "::error::swclock stamp missing from the rootfs"; exit 1; }
+        STAMP_AGE=$(( $(date +%s) - $(sudo date -r "$STAMP" +%s) ))
+        [ "$STAMP_AGE" -ge 0 ] && [ "$STAMP_AGE" -lt 3600 ] || {
+          echo "::error::swclock stamp is not from this build (${STAMP_AGE}s old)"
+          exit 1; }
+        echo "swclock stamp: $(sudo date -r "$STAMP") (${STAMP_AGE}s old)"
+
+        echo "--- boot partition ---"; ls -l /mnt/boot /mnt/boot/slotA
+        echo "--- slot.conf ---"; cat /mnt/boot/slot.conf
+        echo "--- staged cmdline ---"; cat /mnt/boot/slotA/cmdline.txt
+        echo "--- cmdline-extra ---"; cat /mnt/root/boot/cmdline-extra
+
+    - name: Create sample configuration file
+      run: |
+        # Same file the Raspberry Pi images ship. pistar-config reads
+        # pistar-config.txt from the boot partition on first boot and as a
+        # recovery route - mount the card on a PC, drop the file on, reboot.
+        # The reader was already installed and enabled here; what was missing
+        # was this sample, which is how anyone discovers the settings exist.
+        sudo tee /mnt/boot/pistar-config.txt.sample << 'EOF'
+        # Pi-Star OS Boot Configuration
+        # Copy this file to the boot partition as 'pistar-config.txt'
+        # Remove the # from lines you want to use
+        # WARNING: This file will be DELETED after processing for security!
+        #
+        # This file works for FIRST BOOT and RECOVERY:
+        #   - First boot: configure WiFi, SSH, etc. on a new install
+        #   - Recovery: pop the SD card out, mount on a PC, drop this file
+        #     on the boot partition, put card back, reboot
+
+        # === WIFI CONFIGURATION ===
+        # Networks are numbered 1-10; when more than one is in range, the
+        # highest number wins. wifi_ssid (no number) is network 1, the lowest.
+        #wifi_ssid=YourWorkNetwork
+        #wifi_password=YourWorkPassword
+
+        # Preferred over network 1
+        #wifi_ssid_2=YourHomeNetwork
+        #wifi_password_2=YourHomePassword
+
+        #wifi_ssid_3=YourMobileHotspot
+        #wifi_password_3=YourHotspotPassword
+
+        # WiFi country code (affects available channels and power limits)
+        wifi_country=GB
+
+        # === USER SECURITY ===
+        # Set password for pi-star user (default: raspberry); also the
+        # dashboard's login, and SSH's when passwords are allowed
+        #user_password=raspberry
+
+        # Turn SSH on (default: off; also set on the dashboard). Nothing
+        # else here turns it on. On, only keys can log in unless
+        # enable_ssh_password=true is set too.
+        #enable_ssh=true
+
+        # Allow SSH password logins too (default: keys only)
+        #enable_ssh_password=true
+
+        # Add an SSH public key (used once SSH is on)
+        #ssh_key=ssh-rsa AAAAB3NzaC1yc2EAAAA... your-email@example.com
+
+        # === RESTORE A BACKUP ===
+        # Copy a Pi-Star backup (pistar-backup-....tar.gz or .tar.gz.enc,
+        # from the dashboard's Profiles page) onto this boot partition: it is
+        # restored as the hotspot starts. For an encrypted (.enc) backup,
+        # give its passphrase here (or the dashboard asks for it):
+        #backup_passphrase=YourBackupPassphrase
+        # A Pi-Star 4 backup (Pi-Star_Config_....zip) can be copied there
+        # too: its settings are brought across in the dashboard's setup.
+        # Whatever this file sets (Wi-Fi, password, hostname, timezone)
+        # wins over the backup's.
+
+        # === SYSTEM CONFIGURATION ===
+        hostname=pi-star
+        timezone=Europe/London
+        locale=en_GB.UTF-8
+
+        # === SECURITY NOTES ===
+        # - Root account is disabled by default (secure)
+        # - pi-star user has passwordless sudo access
+        # - SSH is off unless enable_ssh=true; on, keys only unless
+        #   enable_ssh_password=true
+        # - THIS FILE WILL BE DELETED after processing for security
+        # - WiFi networks are preferred by number (wifi_ssid_10 highest, wifi_ssid lowest)
+        EOF
+        echo "--- slotA/cmdline.txt ---"; cat /mnt/boot/slotA/cmdline.txt
+
+        # What the bootloader will actually be told to do.
+        grep -q '^bootargs=' /mnt/boot/slotA/cmdline.txt || {
+          echo "::error::cmdline.txt is not in key=value form for env import"; exit 1; }
+        grep -q 'root=LABEL=rootfs-a' /mnt/boot/slotA/cmdline.txt || {
+          echo "::error::root= is not a label"; exit 1; }
+        grep -q 'rootflags=rw' /mnt/boot/slotA/cmdline.txt || {
+          echo "::error::rootflags=rw missing, root would mount read-only"; exit 1; }
+        grep -q '^ACTIVE_SLOT=A$' /mnt/boot/slot.conf || {
+          echo "::error::ACTIVE_SLOT not set to A"; exit 1; }
+
+    - name: Create /data skeleton
+      run: |
+        # pistar-bindmounts binds each /data/etc/<name>/ over /etc/<name>/ and each
+        # /data/var/lib/<name>/ over /var/lib/<name>/. It does that by iterating
+        # over what is already there - "for src in /data/$root/*/" - so an empty
+        # /data means an empty loop: nothing bound, nothing persisted, and every
+        # setting lost on the next slot upgrade, which is the entire point of the
+        # A/B layout. The script creates only three of these itself, in its
+        # ENSURE_DIRS (etc/dhcpcd, var/lib/pistar-mcp, var/lib/raspine-watchdog).
+        # The rest have to exist before first boot, and this is where the
+        # Raspberry Pi build puts them.
+        #
+        # /data/tmp earns its place for a different reason: pistar-upgrade
+        # downloads the new rootfs into it, so without it an upgrade has nowhere
+        # to work and the A/B path cannot run at all.
+        echo "Creating /data partition skeleton..."
+
+        # Persistent directories on /data
+        sudo mkdir -p /mnt/data/etc/dropbear
+        sudo mkdir -p /mnt/data/etc/wpa_supplicant
+        sudo mkdir -p /mnt/data/etc/mmdvmhost
+        sudo mkdir -p /mnt/data/etc/dmrclients
+        sudo mkdir -p /mnt/data/etc/dstarclients
+        sudo mkdir -p /mnt/data/etc/ysfclients
+        sudo mkdir -p /mnt/data/etc/nxdnclients
+        sudo mkdir -p /mnt/data/etc/p25clients
+        sudo mkdir -p /mnt/data/etc/fmclients
+        sudo mkdir -p /mnt/data/etc/aprsclients
+        sudo mkdir -p /mnt/data/etc/pocsagclients
+        sudo mkdir -p /mnt/data/etc/dstarrepeater
+        sudo mkdir -p /mnt/data/etc/pistar-mcp
+        sudo mkdir -p /mnt/data/etc/dhcpcd
+        sudo mkdir -p /mnt/data/var/lib/pistar-mcp
+        sudo mkdir -p /mnt/data/home/pi-star
+        sudo mkdir -p /mnt/data/tmp
+
+        # The SSH host keys, so that upgrading a slot does not present users with
+        # a changed fingerprint on a machine they have already trusted.
+        if [ -d /mnt/root/etc/dropbear ]; then
+          sudo cp /mnt/root/etc/dropbear/* /mnt/data/etc/dropbear/ 2>/dev/null || true
+        fi
+
+        # The WiFi configuration, which pistar-config writes to on first boot.
+        if [ -f /mnt/root/etc/wpa_supplicant/wpa_supplicant.conf ]; then
+          sudo cp /mnt/root/etc/wpa_supplicant/wpa_supplicant.conf /mnt/data/etc/wpa_supplicant/
+        fi
+
+        # Ownership of the home directory, by the ids the rootfs actually used.
+        PISTAR_UID=$(grep '^pi-star:' /mnt/root/etc/passwd | cut -d: -f3)
+        PISTAR_GID=$(grep '^pi-star:' /mnt/root/etc/passwd | cut -d: -f4)
+        sudo chown "${PISTAR_UID}:${PISTAR_GID}" /mnt/data/home/pi-star
+
+        echo "/data skeleton created:"
+        find /mnt/data -type d | sort
+
+    - name: Create system information file
+      run: |
+        sudo tee /mnt/root/etc/pistar-os-release >/dev/null << EOF
+        Pi-Star OS
+        Build Date: ${BUILD_DATE}
+        Version: ${VERSION}
+        Board: ${DESCRIPTION}
+        Alpine Version: ${ALPINE_VERSION}
+        Architecture: ${ALPINE_ARCH}
+        Kernel: Alpine linux-lts
+        EOF
+        cat /mnt/root/etc/pistar-os-release
+
+    - name: Create rootfs tarball from slot A
+      run: |
+        cd /mnt/root
+        sudo tar -cJf "/tmp/Pi-Star_OS-${BOARD}-${VERSION}.rootfs.tar.xz" .
+        sudo chown "$(id -u):$(id -g)" "/tmp/Pi-Star_OS-${BOARD}-${VERSION}.rootfs.tar.xz"
+        cd /tmp
+        sha256sum "Pi-Star_OS-${BOARD}-${VERSION}.rootfs.tar.xz" \
+          > "Pi-Star_OS-${BOARD}-${VERSION}.rootfs.tar.xz.sha256"
+        ls -lh "/tmp/Pi-Star_OS-${BOARD}-${VERSION}.rootfs.tar.xz"
+
+    - name: Report slot usage
+      run: |
+        # The slot is 1536 MiB. Firmware selection is the thing most likely to
+        # overflow it, so the headroom is reported on every build.
+        USED_KB=$(sudo du -sx /mnt/root | cut -f1)
+        USED_MB=$(( USED_KB / 1024 ))
+        echo "Slot A uses ${USED_MB} MiB of 1536 MiB"
+        echo "### ${DESCRIPTION}" >> "$GITHUB_STEP_SUMMARY"
+        echo "- Slot usage: **${USED_MB} MiB** of 1536 MiB" >> "$GITHUB_STEP_SUMMARY"
+        echo "- Firmware packages: \`${FIRMWARE_PACKAGES}\`" >> "$GITHUB_STEP_SUMMARY"
+        if [ "$USED_MB" -gt 1400 ]; then
+          echo "::warning::slot A is ${USED_MB} MiB, close to the 1536 MiB limit"
+        fi
+
+    - name: Create manifest
+      run: |
+        ROOTFS_SIZE=$(stat -c%s "/tmp/Pi-Star_OS-${BOARD}-${VERSION}.rootfs.tar.xz")
+        cat > "/tmp/manifest-${BOARD}.txt" << EOF
+        VERSION=${VERSION}
+        BUILD_DATE=${BUILD_DATE}
+        BOARD=${BOARD}
+        ALPINE_VERSION=${ALPINE_VERSION}
+        ALPINE_ARCH=${ALPINE_ARCH}
+        ROOTFS_FILENAME=Pi-Star_OS-${BOARD}-${VERSION}.rootfs.tar.xz
+        ROOTFS_SIZE=${ROOTFS_SIZE}
+        BUILD_COMMIT=${{ github.sha }}
+        EOF
+        cat "/tmp/manifest-${BOARD}.txt"
+
+    - name: Cleanup and unmount
+      if: always()
+      run: |
+        sudo rm -f /mnt/root/usr/bin/qemu-arm-static
+        sync
+        sudo umount /mnt/data || true
+        sudo umount /mnt/boot || true
+        sudo umount /mnt/root || true
+        [ -n "${LOOP:-}" ] && sudo losetup -d "$LOOP" || true
+
+    - name: Compress image
+      run: |
+        xz -9 -T0 pistar-os.img
+        mv pistar-os.img.xz "Pi-Star_OS-${BOARD}-${VERSION}.img.xz"
+        sha256sum "Pi-Star_OS-${BOARD}-${VERSION}.img.xz" \
+          > "Pi-Star_OS-${BOARD}-${VERSION}.img.xz.sha256"
+        ls -lh "Pi-Star_OS-${BOARD}-${VERSION}.img.xz"
+
+    - name: Collect artifacts
+      run: |
+        mkdir -p artifacts
+        mv "Pi-Star_OS-${BOARD}-${VERSION}.img.xz" artifacts/
+        mv "Pi-Star_OS-${BOARD}-${VERSION}.img.xz.sha256" artifacts/
+        mv "/tmp/Pi-Star_OS-${BOARD}-${VERSION}.rootfs.tar.xz" artifacts/
+        mv "/tmp/Pi-Star_OS-${BOARD}-${VERSION}.rootfs.tar.xz.sha256" artifacts/
+        mv "/tmp/manifest-${BOARD}.txt" artifacts/
+        ls -lh artifacts/
+
+    # Artifacts are TRANSPORT ONLY: the way the per-board files reach the
+    # release job. The release is the durable copy, so they are kept for the
+    # minimum GitHub allows and deleted outright once the release is published.
+    # At ~160 MiB per board per build they filled the account's whole Actions
+    # storage allowance in a single day of bring-up builds.
+    - name: Upload artifacts
+      uses: actions/upload-artifact@v7
+      with:
+        name: Pi-Star_OS-${{ matrix.board }}-${{ env.VERSION }}
+        path: artifacts/
+        retention-days: 1
+
+  # One release per build, carrying every board's assets, so each board's
+  # manifest is reachable at releases/latest/download/manifest-<board>.txt -
+  # the UPDATE_URL written into /etc/pistar-os.conf, which boards fetch without
+  # a token.
+  release:
+    needs: [prepare, build]
+    # Only when every board succeeded. A partial release would advertise a
+    # version that one board has no rootfs for, and an upgrade client reading
+    # its manifest would then be pointed at an asset that does not exist.
+    if: needs.build.result == 'success' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      # write, not read: reading artifacts is enough to download them, but
+      # deleting one needs write, and without it the delete step fails with
+      # "Resource not accessible by integration" after the release has already
+      # been published - leaving ~320 MiB behind.
+      actions: write
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v6
+
+    - name: Download every board's artifacts
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -eu
+        mkdir -p release
+        # gh run download rather than actions/download-artifact, so the upload
+        # and download action versions cannot drift apart.
+        gh run download "${{ github.run_id }}" --dir staging
+        find staging -type f -exec mv -t release/ {} +
+        echo "Assets to publish:"
+        ls -lh release/
+
+    - name: Check the assets are complete
+      run: |
+        set -eu
+        VERSION="${{ needs.prepare.outputs.version }}"
+        MISSING=0
+        for board in $(echo '${{ needs.prepare.outputs.boards }}' | jq -r '.[]'); do
+          for f in "Pi-Star_OS-${board}-${VERSION}.img.xz" \
+                   "Pi-Star_OS-${board}-${VERSION}.img.xz.sha256" \
+                   "Pi-Star_OS-${board}-${VERSION}.rootfs.tar.xz" \
+                   "Pi-Star_OS-${board}-${VERSION}.rootfs.tar.xz.sha256" \
+                   "manifest-${board}.txt"; do
+            if [ ! -f "release/$f" ]; then
+              echo "::error::missing asset: $f"
+              MISSING=1
+            fi
+          done
+        done
+        [ "$MISSING" -eq 0 ] || exit 1
+        echo "All expected assets are present"
+        # The checksums must match what was actually uploaded.
+        cd release
+        for s in *.sha256; do sha256sum -c "$s"; done
+
+    - name: Write the release notes
+      run: |
+        set -eu
+        VERSION="${{ needs.prepare.outputs.version }}"
+        {
+          echo "Pi-Star OS for U-Boot single board computers."
+          echo
+          echo "Alpine Linux ${ALPINE_VERSION} ${ALPINE_ARCH} userland with Alpine's own"
+          echo "\`linux-lts\` kernel and mainline device trees."
+          echo
+          echo "| Board | Image |"
+          echo "| --- | --- |"
+          for board in $(echo '${{ needs.prepare.outputs.boards }}' | jq -r '.[]'); do
+            desc=$(. "boot/boards/${board}.conf"; printf '%s' "$DESCRIPTION")
+            echo "| ${desc} | \`Pi-Star_OS-${board}-${VERSION}.img.xz\` |"
+          done
+          echo
+          echo "Write the \`.img.xz\` for your board to a uSD card. The"
+          echo "\`.rootfs.tar.xz\` is what an installed unit downloads to upgrade"
+          echo "the inactive slot; it is not what you write to a card."
+          echo
+          echo "Default login is \`pi-star\` / \`raspberry\`. SSH is off until it is"
+          echo "enabled in \`pistar-config.txt\` on the boot partition."
+        } > release-notes.md
+        cat release-notes.md
+
+    # Published atomically: every asset goes to a DRAFT release first. A draft
+    # is not served at /releases/latest/download/, so an upgrade client cannot
+    # see the new manifest until all of them are uploaded. The next step then
+    # flips the draft to published in one operation.
+    - name: Upload release assets (draft)
+      id: draft_release
+      uses: softprops/action-gh-release@v3
+      with:
+        tag_name: ${{ needs.prepare.outputs.version }}
+        name: ${{ needs.prepare.outputs.version }}
+        body_path: release-notes.md
+        draft: true
+        files: release/*
+        fail_on_unmatched_files: true
+
+    - name: Publish the release
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        RELEASE_ID: ${{ steps.draft_release.outputs.id }}
+      run: |
+        set -eu
+        VERSION="${{ needs.prepare.outputs.version }}"
+        # The id comes from the step that created the draft, NOT from a lookup
+        # by tag: a draft release has no tag yet, so releases/tags/<version>
+        # returns 404 until the moment it is published.
+        test -n "$RELEASE_ID"
+        # draft is a real boolean (-F); make_latest is a string enum (-f).
+        gh api -X PATCH "repos/${{ github.repository }}/releases/${RELEASE_ID}" \
+          -F draft=false -f make_latest=true >/dev/null
+        echo "Published ${VERSION}"
+        echo "### Released [\`${VERSION}\`](${{ github.server_url }}/${{ github.repository }}/releases/tag/${VERSION})" \
+          >> "$GITHUB_STEP_SUMMARY"
+
+    # Keeps the newest 3 releases and the newest 3 tags; Andy's rule for this
+    # repository, set 2026-12-28. Each build publishes ~320 MiB of assets, so
+    # they would otherwise accumulate.
+    #
+    # The script refuses to delete anything unless the version just published is
+    # both the newest release and GitHub's latest, the counts add up, and no tag
+    # queued for deletion belongs to a release being kept. It re-checks the
+    # latest release before every single deletion, and a tag that is not a
+    # YYYY.MM.DD.RR version is never touched.
+    - name: Prune old releases and tags
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        .github/scripts/prune-releases.sh \
+          "${{ github.repository }}" 3 "${{ needs.prepare.outputs.version }}"
+
+    # Every file in them is now a release asset, so they are pure duplication.
+    # Done last, so nothing is removed until the release is published and its
+    # checksums have been verified.
+    - name: Delete this build's artifacts
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -eu
+        gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+          --jq '.artifacts[] | "\(.id) \(.name)"' |
+        while read -r id name; do
+          gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" \
+            && echo "deleted artifact $name"
+        done

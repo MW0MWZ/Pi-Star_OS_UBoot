@@ -1,0 +1,105 @@
+# Pi-Star OS boot script for U-Boot boards
+# Copyright 2026 Andy Taylor (MW0MWZ)
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Generated per board by boot/mkbootscr.sh - do not edit the compiled boot.scr.
+#
+# Picks the A/B slot and boots it. Everything it needs lives on the FAT boot
+# partition: U-Boot never reads the ext4 root slots, because pistar-upgrade
+# runs mkfs on them during an upgrade and e2fsprogs' default feature set is not
+# something bootability should depend on.
+#
+#   slot.conf          ACTIVE_SLOT=A|B          (the selector)
+#   slot<X>/vmlinuz-lts
+#   slot<X>/initramfs-lts
+#   slot<X>/@DTB@         plus any sibling boards' trees
+#   slot<X>/cmdline.txt   bootargs=...          (key=value, for env import)
+
+setenv pistar_dtb "@DTB@"
+
+# One image can cover a family of boards - the Odroid one serves XU3, XU3-Lite,
+# XU4, HC1 and HC2 - and every one of their trees ships in the slot directory.
+#
+# The image's own default is tried FIRST and ${fdtfile} is only the fallback,
+# which is the opposite of what it looks like it should be. ${fdtfile} sounds
+# like U-Boot telling us which board this is, but on Exynos it is a compile-time
+# default baked into the u-boot-odroid-xu3 package - the string
+# "exynos5422-odroidxu3.dtb", published whatever board it is actually running on.
+# Honouring it cost us the wired NIC: the XU3 tree sets usb@12400000 to
+# dr_mode = "peripheral", and on the XU4 that is the controller the RTL8153
+# gigabit adapter hangs off, so no xHCI was created, the adapter never appeared
+# on the USB bus, and there was no eth0 at all. The XU4 and HC1 trees set it to
+# "host". Most of these boards in the field are XU4, HC1 or HC2, so the image
+# defaults to the XU4 tree and that choice is authoritative.
+#
+# ${fdtfile} is kept as the fallback so a board whose own tree is genuinely
+# absent still gets something. On the sunxi boards ${fdtfile} already equals
+# @DTB@, so the order makes no difference to them.
+setenv pistar_loadfdt '
+	if load ${devtype} ${devnum}:${distro_bootpart} ${fdt_addr_r} ${pistar_dir}/${pistar_dtb}; then
+		echo "Pi-Star: device tree ${pistar_dtb}";
+	else
+		echo "Pi-Star: ${pistar_dtb} not shipped, falling back to ${fdtfile}";
+		load ${devtype} ${devnum}:${distro_bootpart} ${fdt_addr_r} ${pistar_dir}/${fdtfile};
+	fi'
+
+# Default to slot A, so a missing, truncated or corrupt slot.conf still boots
+# something rather than dropping to a U-Boot prompt on a headless hotspot.
+setenv ACTIVE_SLOT A
+# Loading to ${scriptaddr} overwrites the address this script was loaded to.
+# That is safe: cmd_source_script() calls run_command_list(data, len, 0) with a
+# real length, and run_command_list() malloc()s a copy of the buffer whenever
+# len is not -1, so the script being executed is no longer the copy in memory
+# here. Verified against U-Boot v2026.04, which is what both boards use. Re-check
+# if U-Boot is ever bumped, because nothing enforces it.
+if load ${devtype} ${devnum}:${distro_bootpart} ${scriptaddr} slot.conf; then
+	# Import only the one key, so the file can never redefine a U-Boot
+	# variable that matters.
+	env import -t ${scriptaddr} ${filesize} ACTIVE_SLOT
+fi
+
+if test "${ACTIVE_SLOT}" = "B"; then
+	setenv pistar_slot slotB
+	setenv pistar_other slotA
+else
+	setenv pistar_slot slotA
+	setenv pistar_other slotB
+fi
+
+# pistar_try SLOTDIR - load a slot and boot it. Returns only on failure, so the
+# caller can fall through to the other slot.
+setenv pistar_try '
+	echo "Pi-Star: booting ${pistar_dir}";
+	if load ${devtype} ${devnum}:${distro_bootpart} ${kernel_addr_r} ${pistar_dir}/vmlinuz-lts; then
+		if load ${devtype} ${devnum}:${distro_bootpart} ${ramdisk_addr_r} ${pistar_dir}/initramfs-lts; then
+			setenv pistar_rdsize ${filesize};
+			if run pistar_loadfdt; then
+				if load ${devtype} ${devnum}:${distro_bootpart} ${scriptaddr} ${pistar_dir}/cmdline.txt; then
+					env import -t ${scriptaddr} ${filesize} bootargs;
+					echo "Pi-Star: ${bootargs}";
+					bootz ${kernel_addr_r} ${ramdisk_addr_r}:${pistar_rdsize} ${fdt_addr_r};
+				else
+					echo "Pi-Star: no cmdline.txt in ${pistar_dir}";
+				fi;
+			else
+				echo "Pi-Star: no device tree in ${pistar_dir}";
+			fi;
+		else
+			echo "Pi-Star: no initramfs-lts in ${pistar_dir}";
+		fi;
+	else
+		echo "Pi-Star: no vmlinuz-lts in ${pistar_dir}";
+	fi'
+
+# Try the selected slot, then the other one. A slot directory that is missing
+# or half-written therefore does not strand the board: this is the only
+# recovery available before Linux starts, since the boot watchdog is an OpenRC
+# service inside the slot and cannot run if the slot never boots.
+setenv pistar_dir ${pistar_slot}
+run pistar_try
+
+echo "Pi-Star: ${pistar_slot} did not boot, trying ${pistar_other}"
+setenv pistar_dir ${pistar_other}
+run pistar_try
+
+echo "Pi-Star: neither slot booted. Edit slot.conf on the boot partition."

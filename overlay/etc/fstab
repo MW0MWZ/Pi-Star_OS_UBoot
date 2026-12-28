@@ -1,0 +1,15 @@
+# /etc/fstab - Pi-Star OS (U-Boot boards)
+#
+# Mounted by LABEL, never by device node. The SD card is not always mmcblk0:
+# the Orange Pi Zero's device tree enables mmc1 for its XR819 SDIO WiFi, so the
+# card enumerates as mmcblk1 there, while the NanoPi Neo, which has no SDIO
+# WiFi, has it at mmcblk0. Hardcoding mmcblk0p1/p4 left /boot/firmware and
+# /data unmounted on the Orange Pi Zero with "Can't lookup blockdev", while the
+# root filesystem came up fine because it is already found by label.
+#
+# The labels are written at build time by mkfs: BOOT, rootfs-a, rootfs-b, data.
+LABEL=BOOT      /boot/firmware       vfat  defaults,noatime     0  2
+LABEL=data      /data                ext4  defaults,noatime     0  2
+/data/home               /home                none  bind,nofail  0  0
+tmpfs           /tmp             tmpfs  defaults,noatime,nosuid,nodev,noexec,mode=1777,size=96M  0  0
+tmpfs           /var/log         tmpfs  defaults,noatime,nosuid,nodev,size=64M                   0  0

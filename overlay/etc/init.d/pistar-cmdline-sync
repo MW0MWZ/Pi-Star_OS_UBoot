@@ -1,0 +1,62 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh
+# pistar-cmdline-sync - apply the running release's extra kernel arguments
+# Part of Pi-Star OS
+# Copyright 2026 Andy Taylor (MW0MWZ)
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# A release states the kernel arguments it needs in cmdline-extra, and
+# install_slot_boot merges them when that release is installed. But the code
+# performing an installation belongs to the PREVIOUS release, so the release
+# that introduces an argument can never be the one to apply it. Left there, an
+# argument would arrive only on a second upgrade - which cannot be relied on,
+# so in practice it would never arrive at all.
+#
+# This closes that gap: once the running slot has been marked good, its command
+# line is brought into line with what the running release asks for. Identical
+# on every platform: slot_extras_src gives the same path on both, and the
+# slot's command line has the same per-slot shape on both.
+#
+# It takes effect on the NEXT boot, which is what makes it safe to do at all:
+# nothing about the running kernel changes, and sync_slot_cmdline refuses any
+# result that has lost console= or root=.
+
+description="Pi-Star OS kernel command line sync" # used by OpenRC
+
+depend() {
+	use logger
+	# After the health check, so a slot the watchdog may still roll back is
+	# never rewritten - while PENDING, this slot's command line is not ours.
+	after pistar-health-check
+}
+
+SLOT_CONF="/boot/firmware/slot.conf"
+
+start() {
+	[ -f "$SLOT_CONF" ] || return 0
+
+	# shellcheck disable=SC1090
+	. "$SLOT_CONF"
+
+	[ "${PENDING:-false}" = "true" ] && return 0
+	[ -n "${ACTIVE_SLOT:-}" ] || return 0
+
+	# shellcheck source=../../usr/local/lib/pistar-os/bootslot.sh
+	. /usr/local/lib/pistar-os/bootslot.sh
+
+	if ! changed=$(sync_slot_cmdline "$ACTIVE_SLOT"); then
+		ewarn "Could not apply this release's kernel arguments to slot $ACTIVE_SLOT"
+		logger -t pistar-cmdline-sync -p daemon.warn \
+			"Could not apply kernel arguments to slot $ACTIVE_SLOT"
+		# Never fail the boot over this: the running system is unaffected.
+		return 0
+	fi
+
+	if [ -n "$changed" ]; then
+		einfo "Applied this release's kernel arguments to slot $ACTIVE_SLOT (takes effect on the next boot)"
+		logger -t pistar-cmdline-sync -p daemon.notice \
+			"Slot $ACTIVE_SLOT command line updated, effective next boot: $changed"
+	fi
+
+	return 0
+}

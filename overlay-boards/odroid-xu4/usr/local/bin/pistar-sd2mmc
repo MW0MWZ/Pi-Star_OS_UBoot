@@ -1,0 +1,617 @@
+#!/bin/sh
+# pistar-sd2mmc - move a running Pi-Star OS from the SD card to the eMMC.
+#
+# Copyright 2026 Andy Taylor (MW0MWZ)
+# Licensed under the GNU General Public License v2.0.
+#
+# The Odroid XU3/XU4/HC1/HC2 boots from either an SD card or a soldered eMMC
+# module, chosen with a switch on the board, and eMMC is both faster and far
+# more tolerant of the write load a hotspot puts on it. This moves a working
+# system across without reflashing and without losing /data.
+#
+# Ships only on the Odroid image, and refuses to run anywhere else. It also goes
+# in one direction only - SD to eMMC - and proves both ends from sysfs rather
+# than inferring them, because every step after partitioning is destructive and
+# "which disk is which" is the one thing that must not be guessed.
+#
+# It has a second mode. --clear makes the eMMC stand down instead of taking
+# over: it clears the partition table and the reserved space in front of the
+# first partition, so the disk stops answering to BOOT, rootfs-a and the rest.
+# That is needed because two installs with the labels a fresh image ships is an
+# ambiguous system - root=LABEL=rootfs-a matches twice and the eMMC wins, since
+# its controller registers first - and reflashing the card puts the canonical
+# labels back, so from then on the eMMC is the one that has to give way. The
+# same gates apply in both modes bar one: clearing is allowed from the eMMC,
+# because that is exactly the state a board is in when the eMMC has taken the
+# boot over.
+#
+# Deliberately NOT a whole-disk clone. The eMMC is often a different size from
+# the card (on the first unit this was written against it is 165 MiB smaller),
+# so a dd of the whole disk would either fail or truncate the last partition.
+# This recreates the layout and copies filesystem contents instead.
+set -eu
+
+LIB=/usr/local/lib/pistar-os/bootslot.sh
+[ -r "$LIB" ] && . "$LIB"
+[ -r /etc/pistar-os.conf ] && . /etc/pistar-os.conf
+
+# Mount points live under a fixed /run/pistar-emmc rather than a mktemp path:
+# it is on tmpfs, it keeps the tool's footprint predictable, and the paths stay
+# literal so an unset variable can never turn a cleanup into a removal of /root.
+
+TARGET=""
+ASSUME_YES=0
+DRY_RUN=0
+JSON=0
+KEEP_SOURCE_LABELS=0
+MODE=migrate
+CLEAR_BOOTLOADER=0
+STATUS="ok"
+FAILURE=""
+STEPS=""
+
+# Same geometry as the image build, so a migrated disk is indistinguishable
+# from a freshly flashed one.
+# The reserved area in front of the first partition: the partition table, and
+# the space a stored U-Boot environment lives in. Matches the 1MiB the parted
+# call below starts the first partition at.
+GAP_SECTORS=2048
+
+BOOT_END_MIB=257
+SLOT_A_END_MIB=1793
+SLOT_B_END_MIB=3329
+
+usage() {
+	cat <<USAGE
+Usage: pistar-sd2mmc [options]
+
+  --clear        do not migrate: clear the eMMC's partition table and the
+                 reserved space in front of its first partition, so it stops
+                 competing with the card for filesystem labels. Filesystem
+                 contents are left where they are, just made invisible.
+  --bootloader   with --clear, also clear the eMMC's boot hardware partition,
+                 so the board can no longer boot from eMMC at all
+  --target DEV   eMMC device to install onto, or clear (default: autodetected)
+  --yes          do not ask before erasing the target
+  --dry-run      run every check and print the plan, change nothing
+  --json         machine-readable output
+  --keep-source-labels
+                 leave the source card's filesystem labels alone. The default
+                 renames them, because two disks answering to "rootfs-a" makes
+                 which one boots a matter of device scan order.
+  --help         this text
+USAGE
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--target) TARGET="${2:-}"; shift 2 ;;
+		--target=*) TARGET="${1#*=}"; shift ;;
+		--yes|-y) ASSUME_YES=1; shift ;;
+		--dry-run|-n) DRY_RUN=1; shift ;;
+		--json) JSON=1; shift ;;
+		--keep-source-labels) KEEP_SOURCE_LABELS=1; shift ;;
+		--clear) MODE=clear; shift ;;
+		--bootloader) CLEAR_BOOTLOADER=1; shift ;;
+		--help|-h) usage; exit 0 ;;
+		*) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+	esac
+done
+
+# Rejected rather than ignored: silently doing nothing with --bootloader would
+# leave someone believing a bootloader had been cleared.
+if [ "$CLEAR_BOOTLOADER" -eq 1 ] && [ "$MODE" != clear ]; then
+	echo "--bootloader only applies with --clear" >&2
+	exit 2
+fi
+if [ "$KEEP_SOURCE_LABELS" -eq 1 ] && [ "$MODE" = clear ]; then
+	echo "--keep-source-labels does not apply to --clear" >&2
+	exit 2
+fi
+
+# --- output -----------------------------------------------------------------
+# Human output goes to stdout as it happens; JSON is emitted once at the end, so
+# a caller never has to parse a half-written document.
+
+say() { [ "$JSON" -eq 1 ] || echo "$@"; }
+step() { STEPS="${STEPS}${STEPS:+,}\"$1\""; say "  $1"; }
+
+emit() {
+	if [ "$JSON" -eq 1 ]; then
+		printf '{"status":"%s","mode":"%s","target":"%s","source":"%s","dry_run":%s,"steps":[%s]' \
+			"$STATUS" "$MODE" "$TARGET" "${SRC_DISK:-}" \
+			"$( [ "$DRY_RUN" -eq 1 ] && echo true || echo false )" "$STEPS"
+		[ -n "$FAILURE" ] && printf ',"error":"%s"' "$FAILURE"
+		printf '}\n'
+	elif [ -n "$FAILURE" ]; then
+		echo "pistar-sd2mmc: $FAILURE" >&2
+	fi
+}
+
+unmount_work() {
+	umount /run/pistar-emmc/data 2>/dev/null || true
+	umount /run/pistar-emmc/root 2>/dev/null || true
+	umount /run/pistar-emmc/boot 2>/dev/null || true
+}
+
+cleanup_work() {
+	unmount_work
+	rmdir /run/pistar-emmc/data /run/pistar-emmc/root /run/pistar-emmc/boot \
+		2>/dev/null || true
+	rmdir /run/pistar-emmc 2>/dev/null || true
+}
+
+die() {
+	STATUS="failed"
+	FAILURE="$1"
+	cleanup_work
+	emit
+	exit 1
+}
+
+need() {
+	command -v "$1" >/dev/null 2>&1 || die "$1 is not installed"
+}
+
+# --- preflight ---------------------------------------------------------------
+
+[ "$(id -u)" -eq 0 ] || die "must be run as root"
+
+case "${PISTAR_PLATFORM:-}" in
+	uboot) ;;
+	*) die "only U-Boot boards install to eMMC this way" ;;
+esac
+
+# This board, and no other. The device tree is the authority: /etc/pistar-os.conf
+# can be edited or copied between images, but the compatible string comes from
+# the hardware the kernel is actually running on. The prefix covers the whole
+# family - odroid-xu3, odroid-xu3-lite, odroid-xu4, odroid-hc1.
+DT_COMPAT=/sys/firmware/devicetree/base/compatible
+[ -r "$DT_COMPAT" ] || die "no device tree, so the board cannot be identified"
+tr '\000' '\n' < "$DT_COMPAT" | grep -q '^hardkernel,odroid-' \
+	|| die "this tool is only for Odroid XU3/XU4/HC1/HC2 boards"
+
+[ -n "${PISTAR_EMMC_BOOT_PART:-}" ] \
+	|| die "${PISTAR_BOARD:-this board} has no eMMC boot definition"
+
+need dd
+if [ "$MODE" = migrate ]; then
+	for t in parted mkfs.vfat mkfs.ext4 e2label fatlabel blkid partprobe tar; do
+		need "$t"
+	done
+fi
+
+# "SD" for a card, "MMC" for soldered eMMC. This is how the mmc subsystem itself
+# distinguishes them, so it beats guessing from device numbering - which varies
+# by board anyway (the card is mmcblk0 on a NanoPi, mmcblk2 on an Odroid with
+# eMMC fitted, because the eMMC controller registers first).
+mmc_type() {
+	cat "/sys/block/$(basename "$1")/device/type" 2>/dev/null || echo ""
+}
+
+SRC_DISK="${BOOTSLOT_DISK:-}"
+[ -n "$SRC_DISK" ] || die "cannot tell which disk this system is running from"
+[ -b "$SRC_DISK" ] || die "$SRC_DISK is not a block device"
+
+# Migrating is one direction only: running it while already on the eMMC would
+# copy the eMMC onto a card, which is not what anybody means by sd2mmc.
+# Clearing has no such restriction, and must not: a board whose eMMC has taken
+# the boot over is running from the very disk that needs to stand down.
+SRC_TYPE=$(mmc_type "$SRC_DISK")
+case "$SRC_TYPE" in
+	SD) ;;
+	MMC) [ "$MODE" = clear ] || die "this system is already running from the eMMC" ;;
+	*) die "$SRC_DISK is not an mmc device (type '${SRC_TYPE:-unknown}')" ;;
+esac
+
+# Autodetect the eMMC: an mmc device that is not the one we booted from and
+# that has the boot0 hardware partition only eMMC provides.
+if [ -z "$TARGET" ]; then
+	for d in /sys/block/mmcblk*; do
+		[ -d "$d" ] || continue
+		name=$(basename "$d")
+		case "$name" in *boot*|*rpmb*) continue ;; esac
+		# Skipped when migrating, because the target must be the other disk.
+		# Not skipped when clearing, for the reason above.
+		if [ "$MODE" = migrate ] && [ "/dev/$name" = "$SRC_DISK" ]; then
+			continue
+		fi
+		[ "$(mmc_type "/dev/$name")" = "MMC" ] || continue
+		[ -d "/sys/block/${name}${PISTAR_EMMC_BOOT_PART}" ] || continue
+		TARGET="/dev/$name"
+		break
+	done
+fi
+[ -n "$TARGET" ] \
+	|| die "no eMMC found (looked for an mmc device with ${PISTAR_EMMC_BOOT_PART})"
+[ -b "$TARGET" ] || die "$TARGET is not a block device"
+[ "$MODE" = clear ] || [ "$TARGET" != "$SRC_DISK" ] \
+	|| die "refusing to install onto the disk we booted from"
+
+TGT_TYPE=$(mmc_type "$TARGET")
+[ "$TGT_TYPE" = "MMC" ] \
+	|| die "$TARGET is not eMMC (type '${TGT_TYPE:-unknown}') - refusing to erase it"
+
+TGT_NAME=$(basename "$TARGET")
+# Both tests, not either: --target is a user-supplied device name and an SD card
+# must never reach the dd calls below.
+[ -d "/sys/block/${TGT_NAME}${PISTAR_EMMC_BOOT_PART}" ] \
+	|| die "$TARGET has no ${PISTAR_EMMC_BOOT_PART}, so it is not an eMMC"
+BOOT_BLK="/dev/${TGT_NAME}${PISTAR_EMMC_BOOT_PART}"
+if [ "$MODE" = migrate ] || [ "$CLEAR_BOOTLOADER" -eq 1 ]; then
+	[ -b "$BOOT_BLK" ] \
+		|| die "$BOOT_BLK is missing, so the bootloader cannot be written or cleared"
+fi
+
+PS=$(part_suffix "$TGT_NAME")
+TGT_P1="${TARGET}${PS}1"; TGT_P2="${TARGET}${PS}2"
+TGT_P3="${TARGET}${PS}3"; TGT_P4="${TARGET}${PS}4"
+
+# --- clear ---------------------------------------------------------------------
+# Everything below this point is the migration. Clearing shares the gates above
+# and nothing else, so it runs here and exits.
+
+if [ "$MODE" = clear ]; then
+	# A card being present is not proof it can boot, but its absence IS proof
+	# that nothing else can, and clearing the only bootable medium leaves a
+	# board that does not come back.
+	CARD_PRESENT=0
+	for d in /sys/block/mmcblk*; do
+		[ -d "$d" ] || continue
+		name=$(basename "$d")
+		case "$name" in *boot*|*rpmb*) continue ;; esac
+		[ "$(mmc_type "/dev/$name")" = "SD" ] && CARD_PRESENT=1
+	done
+
+	say "Clearing the eMMC so it stops competing with the SD card"
+	say "  target:      $TARGET (eMMC)"
+	say "  clearing:    the partition table and the $GAP_SECTORS sectors in front of"
+	say "               the first partition, where a stored U-Boot environment lives"
+	[ "$CLEAR_BOOTLOADER" -eq 1 ] && say "               and $BOOT_BLK, the bootloader"
+	say "  filesystems: left where they are, only made invisible"
+	say ""
+
+	if [ "$TARGET" = "$SRC_DISK" ]; then
+		say "  NOTE: this system is running from $TARGET. It keeps working until you"
+		say "        shut it down, because the partition table is only read at scan"
+		say "        time, but it will not boot again afterwards."
+		say ""
+	fi
+	if [ "$CARD_PRESENT" -eq 0 ]; then
+		say "  WARNING: no SD card is present. Once this disk stops answering there"
+		say "           may be nothing left for the board to boot."
+		say ""
+	fi
+
+	if [ "$DRY_RUN" -eq 1 ]; then
+		step "preflight passed"
+		STATUS="dry-run"
+		say ""
+		say "Dry run: nothing was changed."
+		emit
+		exit 0
+	fi
+
+	if [ "$ASSUME_YES" -ne 1 ]; then
+		[ "$JSON" -eq 1 ] && die "refusing to clear $TARGET without --yes in JSON mode"
+		printf 'Type the word ERASE to clear %s: ' "$TARGET"
+		read -r reply
+		[ "$reply" = "ERASE" ] || die "aborted at the confirmation prompt"
+	fi
+
+	# Nothing is unmounted first. A mounted filesystem on this disk keeps working
+	# from the mapping the kernel already holds - the table is only consulted at
+	# scan time - and the running root could not be unmounted anyway.
+	dd if=/dev/zero of="$TARGET" bs=512 count="$GAP_SECTORS" conv=fsync \
+		status=none || die "could not clear the start of $TARGET"
+	step "partition table and bootloader gap cleared"
+
+	if [ "$CLEAR_BOOTLOADER" -eq 1 ]; then
+		# boot0 ships read-only, so it is unlocked and then put back as it was.
+		RO="/sys/block/${TGT_NAME}${PISTAR_EMMC_BOOT_PART}/force_ro"
+		RO_WAS=""
+		if [ -f "$RO" ]; then
+			RO_WAS=$(cat "$RO")
+			echo 0 > "$RO" || die "could not unlock $BOOT_BLK for writing"
+		fi
+		BOOT_SECTORS=$(cat \
+			"/sys/block/${TGT_NAME}${PISTAR_EMMC_BOOT_PART}/size" 2>/dev/null \
+			|| echo 0)
+		[ "$BOOT_SECTORS" -gt 0 ] || BOOT_SECTORS="$GAP_SECTORS"
+		dd if=/dev/zero of="$BOOT_BLK" bs=512 count="$BOOT_SECTORS" conv=fsync \
+			status=none || {
+				[ -n "$RO_WAS" ] && echo "$RO_WAS" > "$RO" 2>/dev/null || true
+				die "clearing $BOOT_BLK failed"
+			}
+		[ -n "$RO_WAS" ] && echo "$RO_WAS" > "$RO" 2>/dev/null || true
+		step "bootloader cleared"
+	fi
+
+	sync
+	say ""
+	if [ "$TARGET" = "$SRC_DISK" ]; then
+		say "Done. Shut down and boot the card: this system will not come back."
+	else
+		say "Done. $TARGET answers to no label now; reboot to pick up the card."
+	fi
+	emit
+	exit 0
+fi
+
+# --- migrate -------------------------------------------------------------------
+
+# Size. The fixed part of the layout must fit with room left for /data.
+TGT_KB=$(cat "/sys/block/$TGT_NAME/size" 2>/dev/null || echo 0)
+TGT_MIB=$(( TGT_KB / 2048 ))
+[ "$TGT_MIB" -gt "$(( SLOT_B_END_MIB + 512 ))" ] \
+	|| die "$TARGET is ${TGT_MIB} MiB, too small for the layout plus /data"
+
+# The bootloader we are about to copy must actually be there. A card written by
+# something other than our image build could have an empty region, and copying
+# that would produce an eMMC that is partitioned, populated and unbootable.
+SHIFT="${PISTAR_EMMC_BOOT_SHIFT:-1}"
+SECTORS="${PISTAR_EMMC_BOOT_SECTORS:-2046}"
+NONZERO=$(dd if="$SRC_DISK" bs=512 skip="$SHIFT" count=64 2>/dev/null \
+	| tr -d '\000' | wc -c)
+[ "${NONZERO:-0}" -gt 0 ] \
+	|| die "no bootloader found on $SRC_DISK - refusing to install an unbootable eMMC"
+
+FW_DIR="${BOOTSLOT_FW_DIR:-/boot/firmware}"
+grep -q " $FW_DIR " /proc/mounts \
+	|| die "$FW_DIR is not mounted, so there is no boot partition to copy"
+# running_slot returns empty rather than failing when it cannot tell, so the
+# fallback has to test the value, not the exit status.
+RUNNING=$(running_slot 2>/dev/null || true)
+case "$RUNNING" in A|B) ;; *) RUNNING=A ;; esac
+
+say "Moving Pi-Star OS from the SD card to the eMMC"
+say "  source:      $SRC_DISK (SD card, running slot $RUNNING)"
+say "  target:      $TARGET (eMMC, ${TGT_MIB} MiB)"
+say "  bootloader:  $BOOT_BLK, shifted ${SHIFT} sector(s)"
+say ""
+
+if [ "$DRY_RUN" -eq 1 ]; then
+	step "preflight passed"
+	STATUS="dry-run"
+	say ""
+	say "Dry run: nothing was changed."
+	emit
+	exit 0
+fi
+
+# --- confirmation -------------------------------------------------------------
+
+if [ "$ASSUME_YES" -ne 1 ]; then
+	[ "$JSON" -eq 1 ] && die "refusing to erase $TARGET without --yes in JSON mode"
+	echo "This ERASES EVERYTHING on $TARGET."
+	blkid -o device "$TARGET"* 2>/dev/null | sed 's/^/  existing: /' || true
+	printf 'Type the word ERASE to continue: '
+	read -r reply
+	[ "$reply" = "ERASE" ] || die "aborted at the confirmation prompt"
+fi
+
+# --- partition and format -------------------------------------------------------
+
+while read -r dev mp _; do
+	case "$dev" in
+		"$TGT_P1"|"$TGT_P2"|"$TGT_P3"|"$TGT_P4") umount "$mp" 2>/dev/null || true ;;
+	esac
+done < /proc/mounts
+
+# Everything in the target's user area below the first partition survives
+# otherwise: parted rewrites only sector 0 and the first mkfs starts at 1 MiB,
+# so a factory bootloader and, more to the point, a factory U-Boot environment
+# live on in between. A stored environment overrides distro_bootcmd completely,
+# which is the one thing that can stop this disk booting no matter how correct
+# everything written below it is. BL1 is read from the boot hardware partition
+# (EMMC_BOOT_PART, checked above), never from here, so clearing it is safe.
+# 2048 sectors is the 1 MiB the parted call below starts the first partition at.
+dd if=/dev/zero of="$TARGET" bs=512 count=2048 conv=fsync status=none \
+	|| die "could not clear the bootloader area of $TARGET"
+step "target bootloader area cleared"
+
+parted -s "$TARGET" \
+	mklabel msdos \
+	mkpart primary fat32 1MiB "${BOOT_END_MIB}MiB" \
+	mkpart primary ext4 "${BOOT_END_MIB}MiB" "${SLOT_A_END_MIB}MiB" \
+	mkpart primary ext4 "${SLOT_A_END_MIB}MiB" "${SLOT_B_END_MIB}MiB" \
+	mkpart primary ext4 "${SLOT_B_END_MIB}MiB" 100% \
+	|| die "partitioning $TARGET failed"
+step "partitioned"
+
+# Wait for all four device nodes, not just the last one.
+#
+# Rewriting the table on a disk that already had partitions makes the kernel
+# issue a remove and an add for each one, and mdev can end up processing those
+# out of order and leaving a node deleted. Observed on an eMMC that already had
+# a p1: the kernel and sysfs both listed mmcblk0p1 while /dev/mmcblk0p1 was
+# absent, and partprobe would not bring it back - only a mdev rescan did. Going
+# only by the last partition hid this until a mount failed much later with
+# "Can't lookup blockdev", which looks nothing like the real cause.
+settle_nodes() {
+	i=0
+	while [ "$i" -lt 15 ]; do
+		if [ -b "$TGT_P1" ] && [ -b "$TGT_P2" ] && \
+		   [ -b "$TGT_P3" ] && [ -b "$TGT_P4" ]; then
+			return 0
+		fi
+		partprobe "$TARGET" 2>/dev/null || true
+		command -v mdev >/dev/null 2>&1 && mdev -s 2>/dev/null || true
+		command -v udevadm >/dev/null 2>&1 && udevadm settle 2>/dev/null || true
+		i=$(( i + 1 )); sleep 1
+	done
+	return 1
+}
+
+settle_nodes || die "the partition device nodes for $TARGET never appeared"
+
+# Labels are load-bearing: these boards boot root=LABEL=, because the busybox
+# mount in Alpine's initramfs cannot resolve PARTUUID.
+mkfs.vfat -F 32 -n BOOT "$TGT_P1" >/dev/null 2>&1 || die "mkfs.vfat failed on $TGT_P1"
+mkfs.ext4 -q -F -L rootfs-a "$TGT_P2" || die "mkfs.ext4 failed on $TGT_P2"
+mkfs.ext4 -q -F -L rootfs-b "$TGT_P3" || die "mkfs.ext4 failed on $TGT_P3"
+mkfs.ext4 -q -F -L data "$TGT_P4" || die "mkfs.ext4 failed on $TGT_P4"
+step "formatted"
+
+# --- bootloader -----------------------------------------------------------------
+# Before the filesystems, so a failure here cannot be hidden by a target that
+# otherwise looks complete. boot0 ships read-only and has to be unlocked.
+
+RO="/sys/block/${TGT_NAME}${PISTAR_EMMC_BOOT_PART}/force_ro"
+RO_WAS=""
+if [ -f "$RO" ]; then
+	RO_WAS=$(cat "$RO")
+	echo 0 > "$RO" || die "could not unlock $BOOT_BLK for writing"
+fi
+
+dd if="$SRC_DISK" of="$BOOT_BLK" bs=512 skip="$SHIFT" count="$SECTORS" \
+	conv=fsync status=none || {
+		[ -n "$RO_WAS" ] && echo "$RO_WAS" > "$RO" 2>/dev/null || true
+		die "copying the bootloader failed"
+	}
+
+# U-Boot reads its environment from the same sector on both media, so it does
+# not move with the shift and is cleared explicitly - a stale environment can
+# override the boot script entirely.
+if [ -n "${PISTAR_EMMC_ENV_SECTOR:-}" ]; then
+	dd if=/dev/zero of="$BOOT_BLK" bs=512 \
+		seek="$PISTAR_EMMC_ENV_SECTOR" count="${PISTAR_EMMC_ENV_COUNT:-32}" \
+		conv=fsync status=none 2>/dev/null || true
+fi
+[ -n "$RO_WAS" ] && echo "$RO_WAS" > "$RO" 2>/dev/null || true
+step "bootloader written"
+
+# --- copy the system --------------------------------------------------------------
+
+mkdir -p /run/pistar-emmc/boot /run/pistar-emmc/root /run/pistar-emmc/data
+
+settle_nodes || die "the partition device nodes vanished before copying"
+mount -t vfat "$TGT_P1" /run/pistar-emmc/boot \
+	|| die "cannot mount the new boot partition"
+tar -C "$FW_DIR" -cf - . | tar -C /run/pistar-emmc/boot -xf - \
+	|| die "copying the boot partition failed"
+# Slot B has nothing in it yet, so the new disk boots A whichever slot the
+# source happens to be running.
+if [ "$RUNNING" != "A" ] && [ -d /run/pistar-emmc/boot/slotB ]; then
+	rm -rf /run/pistar-emmc/boot/slotA
+	cp -a /run/pistar-emmc/boot/slotB /run/pistar-emmc/boot/slotA
+fi
+rm -rf /run/pistar-emmc/boot/slotB
+
+# slot.conf is bookkeeping as well as the slot selector. pistar-upgrade reads
+# SLOT_A_VERSION and SLOT_B_VERSION to work out what is installed where, and
+# pistar-slot-info reports them. Writing ACTIVE_SLOT on its own left a disk that
+# had just been given a complete slot A reporting "Slot A: not installed", and
+# made the first upgrade's bookkeeping start from a wrong answer. Every key the
+# shipped slot.conf carries is written here, with the same quoting pistar-upgrade
+# uses, so the two agree on the format.
+#
+# The version comes from the rootfs being copied - that file is what slot A will
+# actually contain, so it is the authority, not the source's own slot.conf. If it
+# is somehow unreadable the key is left empty, exactly as a fresh image ships it:
+# wrong bookkeeping is worth reporting, but not worth failing a migration whose
+# filesystems are already written.
+SLOT_A_VER=$(sed -n 's/^Version:[[:space:]]*//p' /etc/pistar-os-release 2>/dev/null \
+	| head -1)
+[ -n "$SLOT_A_VER" ] || say "  note: no version in /etc/pistar-os-release, slot A recorded without one"
+
+# Slot B is deliberately empty: the migration collapses to one slot, so there is
+# nothing for an upgrade to roll back to until it installs one.
+cat > /run/pistar-emmc/boot/slot.conf <<SLOTCONF
+ACTIVE_SLOT=A
+PREVIOUS_SLOT=
+PENDING=false
+BOOT_TRIES=0
+SLOT_A_VERSION="$SLOT_A_VER"
+SLOT_B_VERSION=
+SLOTCONF
+sync
+umount /run/pistar-emmc/boot
+step "boot partition copied"
+
+# The live root. /proc, /sys, /dev and /run are kernel-populated, /tmp is
+# scratch, and /data and the boot partition are separate filesystems copied
+# separately. Everything else is the system itself.
+mount -t ext4 "$TGT_P2" /run/pistar-emmc/root || die "cannot mount the new root"
+tar -C / -cf - \
+	--exclude=./proc/* --exclude=./sys/* --exclude=./dev/* \
+	--exclude=./run/* --exclude=./tmp/* \
+	--exclude=./data --exclude=./boot/firmware \
+	--exclude=./mnt/* --exclude=./media/* \
+	. 2>/dev/null | tar -C /run/pistar-emmc/root -xf - \
+	|| die "copying the root filesystem failed"
+mkdir -p /run/pistar-emmc/root/proc /run/pistar-emmc/root/sys \
+         /run/pistar-emmc/root/dev /run/pistar-emmc/root/run \
+         /run/pistar-emmc/root/tmp /run/pistar-emmc/root/data \
+         /run/pistar-emmc/root/boot/firmware
+chmod 1777 /run/pistar-emmc/root/tmp
+sync
+umount /run/pistar-emmc/root
+step "root filesystem copied"
+
+# /data carries the user's configuration, so losing it is the one outcome that
+# would make this tool worse than a reflash.
+mount -t ext4 "$TGT_P4" /run/pistar-emmc/data \
+	|| die "cannot mount the new data partition"
+if grep -q ' /data ' /proc/mounts; then
+	tar -C /data -cf - . | tar -C /run/pistar-emmc/data -xf - \
+		|| die "copying /data failed"
+fi
+sync
+umount /run/pistar-emmc/data
+step "data copied"
+
+cleanup_work
+
+# --- retire the source's labels ------------------------------------------------
+# Two disks answering to the same labels makes which one boots depend on device
+# scan order. Renaming the source leaves exactly one of each, at the cost of the
+# card no longer booting on its own - which is the intent when the eMMC takes
+# over, and reversible with e2label.
+
+if [ "$KEEP_SOURCE_LABELS" -eq 0 ]; then
+	SPS=$(part_suffix "$(basename "$SRC_DISK")")
+	# Partition 1 is in this list and used not to be, and the loop used e2label
+	# for all of them. e2label cannot write a FAT label - it fails on the
+	# superblock magic - and the failure was swallowed, so both disks were
+	# always left answering to BOOT and fstab's "LABEL=BOOT /boot/firmware"
+	# mounted whichever one the kernel enumerated first. On an Odroid that is
+	# the eMMC, because its controller registers first.
+	for n in 1:BOOT 2:rootfs-a 3:rootfs-b 4:data; do
+		idx="${n%%:*}"; lbl="${n##*:}"
+		dev="${SRC_DISK}${SPS}${idx}"
+		[ -b "$dev" ] || continue
+		cur=$(blkid -s LABEL -o value "$dev" 2>/dev/null || echo "")
+		[ "$cur" = "$lbl" ] || continue
+		case "$(blkid -s TYPE -o value "$dev" 2>/dev/null)" in
+			vfat)
+				# This is the running system's own boot partition, so it is
+				# mounted. Write the label with it read-only and put it back.
+				mp=$(awk -v d="$dev" '$1 == d { print $2; exit }' /proc/mounts)
+				[ -n "$mp" ] && mount -o remount,ro "$mp" 2>/dev/null || true
+				fatlabel "$dev" "${lbl}-sd" >/dev/null 2>&1 || true
+				[ -n "$mp" ] && mount -o remount,rw "$mp" 2>/dev/null || true
+				;;
+			*)
+				e2label "$dev" "${lbl}-sd" 2>/dev/null || true
+				;;
+		esac
+	done
+	step "source labels retired"
+fi
+
+STATUS="ok"
+say ""
+say "Done. Shut down, set the boot switch to eMMC, and take the card out."
+say ""
+say "The card has to come out, not just lose the switch. U-Boot's boot order"
+say "is \"mmc2 mmc1 mmc0\" - the card slot before the eMMC - so while a card"
+say "is in, the eMMC's own U-Boot finds the card's boot script first and boots"
+say "that, whatever the switch is set to. The card's labels have been retired,"
+say "so it will not boot on its own either: reflash it to use it again."
+if [ "$KEEP_SOURCE_LABELS" -eq 1 ]; then
+	say ""
+	say "WARNING: both disks now answer to the same labels. Remove the card"
+	say "         before booting, or which one is used depends on scan order."
+fi
+emit
